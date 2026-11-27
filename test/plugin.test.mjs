@@ -824,8 +824,8 @@ test("frequent turns still rotate a process after ten minutes", async (t) => {
   assert.equal(f.processes.length, 2);
 });
 
-function delayIdleClose(f) {
-  const process = f.processes[0], bridge = f.bridges[0];
+function delayIdleClose(f, index = 0) {
+  const process = f.processes[index], bridge = f.bridges[index];
   const processClosing = deferred(), bridgeClosing = deferred(), exited = deferred(), closed = deferred();
   const end = process.end, close = bridge.close;
   process.end = async () => { processClosing.resolve(); await exited.promise; await end(); };
@@ -868,6 +868,93 @@ test("concurrent completions wait for both eviction handles and recheck capacity
   assert.equal(f.runtime.idle.size, 2);
   assert.deepEqual(f.processes.map((process) => process.ended), [true, true, false, false]);
   assert.deepEqual(f.bridges.map((bridge) => bridge.closeCount), [1, 1, 0, 0]);
+});
+
+test("taking a different idle process frees capacity while eviction continues", { timeout: 2000 }, async (t) => {
+  const f = fixture({ complete: false });
+  for (const [index, conversation] of ["first", "second"].entries()) {
+    const done = f.run(f.delivery({ conversation }));
+    await f.started(index + 1);
+    await f.turns[index].finish();
+    await done;
+  }
+  const gate = delayIdleClose(f);
+  t.after(async () => { gate.release(); await f.runtime.dispose(); });
+  let admitted = false;
+  const third = f.run(f.delivery({ conversation: "third" })).then(() => { admitted = true; });
+  await f.started(3);
+  await f.turns[2].finish();
+  await gate.bridgeClosing;
+  gate.releaseProcess();
+
+  const secondFollowUp = f.run(f.delivery({ conversation: "second" }));
+  await f.started(4);
+  const thirdFollowUp = f.run(f.delivery({ conversation: "third" }));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(admitted, true, "the third turn should release its lane when the second conversation takes its process");
+  await f.started(5);
+  assert.equal(f.bridges[0].closeCount, 0);
+  assert.equal(f.turns[4].process, f.processes[2]);
+  assert.equal(f.processes.length, 3);
+  gate.releaseBridge();
+  await f.turns[3].finish();
+  await f.turns[4].finish();
+  await Promise.all([third, secondFollowUp, thirdFollowUp]);
+});
+
+for (const [deadline, ageAtCompletion, wait] of [
+  ["idle timeout", 0, 5 * 60_000],
+  ["maximum process age", 9 * 60_000, 60_000],
+]) {
+  test(`a pending admission honors its ${deadline} while every slot is reserved`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const f = fixture({ complete: false });
+    const waiting = f.run(f.delivery({ conversation: "waiting" }));
+    await f.started(1);
+    t.mock.timers.tick(ageAtCompletion);
+    for (const [index, conversation] of ["first", "second"].entries()) {
+      const done = f.run(f.delivery({ conversation }));
+      await f.started(index + 2);
+      await f.turns[index + 1].finish();
+      await done;
+    }
+    const evictions = [delayIdleClose(f, 1), delayIdleClose(f, 2)];
+    t.after(async () => {
+      for (const eviction of evictions) eviction.release();
+      await f.runtime.dispose();
+    });
+    for (const eviction of evictions) eviction.releaseProcess();
+    await f.turns[0].finish();
+    await evictions[0].bridgeClosing;
+    t.mock.timers.tick(wait - 1);
+    assert.equal(f.processes[0].ended, false);
+    t.mock.timers.tick(1);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(f.runtime.idle.size, 2, "neither existing slot was released");
+    assert.equal(f.processes[0].ended, true);
+    assert.equal(f.bridges[0].closeCount, 1);
+    assert.ok(f.runtime.store.read(f.runtime.store.key("agent", "waiting")));
+    await waiting;
+  });
+}
+
+test("an eviction failure reaches the turn waiting for that slot", async (t) => {
+  const f = fixture();
+  t.after(() => f.runtime.dispose());
+  for (const conversation of ["first", "second"]) await f.run(f.delivery({ conversation }));
+  const close = f.bridges[0].close;
+  f.bridges[0].close = async () => {
+    await close();
+    throw new Error("Fixture eviction failed");
+  };
+
+  await assert.rejects(f.run(f.delivery({ conversation: "third" })), {
+    message: "Fixture eviction failed", cleanupFailure: true,
+  });
+  assert.equal(f.processes[2].ended, true);
+  assert.equal(f.bridges[2].closeCount, 1);
 });
 
 test("a follow-up waits for its evicted bridge before resuming the saved thread", async (t) => {
