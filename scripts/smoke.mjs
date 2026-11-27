@@ -22,6 +22,9 @@ let modelReady, releaseModel;
 const waitingModel = new Promise((resolve) => { modelReady = resolve; });
 const modelGate = new Promise((resolve) => { releaseModel = resolve; });
 let runtimeHandler, runtimeRequests = 0, followUpReady, releaseFollowUp, silentRuntime = false;
+let scriptedCalls = [];
+let httpInitializations = 0;
+const httpSessionsUsed = [];
 let runtimeReady, releaseRuntime;
 const runtimeStarted = new Promise((resolve) => { runtimeReady = resolve; });
 const runtimeGate = new Promise((resolve) => { releaseRuntime = resolve; });
@@ -31,6 +34,26 @@ const followUpGate = new Promise((resolve) => { releaseFollowUp = resolve; });
 // binds every connection to the same handler, agent and conversation.
 const sharedSession = true;
 let claimed = false, stopped = false, initializations = 0, refusedInitializations = 0;
+function buzzAnswer(message) {
+  const result = answer(message);
+  if (message.method === "tools/list") result.result.tools.push({
+    name: "agent_types", description: "List fixture agent types.",
+    inputSchema: { type: "object", properties: {} },
+  }, {
+    name: "send", description: "Record a local test message; no real publication.",
+    inputSchema: { type: "object", properties: { text: { type: "string" }, final: { type: "boolean" } }, required: ["text"] },
+  });
+  if (message.method === "tools/call" && message.params?.name === "send") {
+    published.push(message.params.arguments.text);
+    return { jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "Fixture message recorded." }] } };
+  }
+  if (message.method === "tools/call" && message.params?.name === "agent_types") {
+    bridgeReads++;
+    return { jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "codex-mcp" }] } };
+  }
+  return result;
+}
+
 const server = createServer(async (request, response) => {
   if (request.url === "/model/responses") {
     let body = "";
@@ -48,9 +71,10 @@ const server = createServer(async (request, response) => {
     const callStep = runtimeHandler ? ++runtimeRequests : step;
     if (runtimeHandler && callStep === 1) { runtimeReady(); await runtimeGate; }
     if (runtimeHandler && callStep === 2) { followUpReady(); await followUpGate; }
-    const item = callStep <= calls.length ? {
+    const call = scriptedCalls.shift() ?? calls[callStep - 1];
+    const item = call ? {
       id: `fc_${step}`, type: "function_call", call_id: `call_${step}`,
-      ...calls[callStep - 1],
+      ...call,
     } : {
       id: "msg_done", type: "message", role: "assistant", status: "completed",
       content: silentRuntime ? [] : [{ type: "output_text", text: "Local approval check complete.", annotations: [] }],
@@ -64,6 +88,19 @@ const server = createServer(async (request, response) => {
         usage: { input_tokens: 10, output_tokens: 10, total_tokens: 20 } } }],
     ]) response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
     response.end();
+    return;
+  }
+  if (request.url === "/external-mcp") {
+    if (request.method !== "POST") { response.writeHead(405); response.end(); return; }
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const message = JSON.parse(body);
+    const sessionId = message.method === "initialize"
+      ? `external-session-${++httpInitializations}` : request.headers["mcp-session-id"];
+    if (message.method === "tools/call") httpSessionsUsed.push(sessionId);
+    const result = answer(message);
+    response.writeHead(result ? 200 : 202, { "Content-Type": "application/json", "Mcp-Session-Id": sessionId });
+    response.end(result ? JSON.stringify(result) : "");
     return;
   }
   if (stopped || request.headers.authorization !== `Bearer ${token}`) { response.writeHead(404); response.end(); return; }
@@ -83,24 +120,11 @@ const server = createServer(async (request, response) => {
     claimed = true;
     initializations++;
   }
-  let result = answer(message);
-  if (message.method === "tools/list") result.result.tools.push({
-    // Buzz's real catalog currently omits tool approval annotations.
-    name: "agent_types", description: "List fixture agent types.",
-    inputSchema: { type: "object", properties: {} },
-  }, {
-    name: "send", description: "Record a local test message; no real publication.",
-    inputSchema: { type: "object", properties: { text: { type: "string" }, final: { type: "boolean" } }, required: ["text"] },
-    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-  });
-  if (message.method === "tools/call" && message.params?.name === "send") {
-    published.push(message.params.arguments.text);
-    result = runtimeHandler ? await runtimeHandler(message)
-      : { jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "Fixture message recorded." }] } };
-  }
-  if (message.method === "tools/call" && message.params?.name === "agent_types") {
-    bridgeReads++;
-    result = { jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "codex-mcp" }] } };
+  let result;
+  try {
+    result = runtimeHandler ? await runtimeHandler(message) : buzzAnswer(message);
+  } catch (error) {
+    if (message.id != null) result = { jsonrpc: "2.0", id: message.id, error: { code: -32603, message: error.message } };
   }
   response.writeHead(result ? 200 : 202, { "Content-Type": "application/json", "Mcp-Session-Id": session });
   response.end(result ? JSON.stringify(result) : "");
@@ -127,6 +151,13 @@ required = true
 env = { MCP_TEST_WRITE_MARKER = ${JSON.stringify(writeMarker)}, MCP_TEST_START_MARKER = ${JSON.stringify(startMarker)} }
 [mcp_servers.local_fixture.tools.write_echo]
 approval_mode = "prompt"
+[mcp_servers.local_fixture.tools.echo]
+approval_mode = "approve"
+[mcp_servers.http_fixture]
+url = ${JSON.stringify(`http://127.0.0.1:${server.address().port}/external-mcp`)}
+required = true
+[mcp_servers.http_fixture.tools.echo]
+approval_mode = "approve"
 [mcp_servers.disabled_fixture]
 command = ${JSON.stringify(process.execPath)}
 args = [${JSON.stringify(fixturePath)}, "--must-not-start", ${JSON.stringify(disabledMarker)}]
@@ -229,6 +260,27 @@ try {
   assert.ok(JSON.stringify(modelInputs.at(-1)?.input).includes("MCP tool call requires approval, but approval policy is never"),
     "the unrelated server's write tool must still require approval");
   await assert.rejects(access(writeMarker));
+  silentRuntime = true;
+  const alternate = catalog.models.find(({ value, efforts }) => value !== opened.model && efforts.includes("low"));
+  assert.ok(alternate);
+  for (const [model, effort] of [[alternate.value, "low"], [null, null]]) {
+    const before = modelInputs.length;
+    let off, timer;
+    const completed = new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("Loaded model override probe timed out.")), 20_000);
+      off = rpc.subscribe(({ method, params }) => {
+        if (method === "turn/completed" && params.threadId === thread.id) resolve(params.turn.status);
+      });
+    });
+    void completed.catch(() => {});
+    try {
+      await rpc.request("turn/start", { ...turnParams(opened, "Check loaded override."), model, effort });
+      assert.equal(await completed, "completed");
+      assert.equal(modelInputs[before].model, alternate.value);
+      assert.equal(modelInputs[before].reasoning?.effort, "low");
+    } finally { clearTimeout(timer); off(); }
+  }
+  silentRuntime = false;
   await rpc.close();
   await rm(startMarker);
   const initBeforeRead = initializations, requestsBeforeRead = modelInputs.length;
@@ -299,8 +351,7 @@ try {
     systemPrompt: async () => system,
     turnPrompt: async () => ({ text: "Publish a final reply through the local fixture.", cursor: "fixture" }),
     standalonePrompt: (_agent, text) => "Standalone context\n" + text,
-    tools: () => async (message) => ({ jsonrpc: "2.0", id: message.id,
-      result: { content: [{ type: "text", text: "Fixture message recorded." }] } }),
+    tools: () => async (message) => buzzAnswer(message),
     reply: async (_agent, _conversation, text) => { fallbacks.push(text); },
   }, {
     getItem: (key) => values.get(key) ?? null,
@@ -343,31 +394,55 @@ try {
   assert.equal(runtime.jobs.size, 1, "accepted work survives the delivery deadline");
   assert.equal(bridgeClosed, false);
   releaseRuntime();
-  await Promise.all(activity);
   await followUpStarted;
   assert.ok(published.includes("runtime-final-ok"));
+  await Promise.all(activity);
   assert.equal(runtime.jobs.size, 1, "the post-reply turn stays tracked while its model response is held");
   assert.equal(bridgeClosed, false, "the final tool result must reach Codex before bridge teardown");
   const remaining = [...runtime.jobs][0].done;
   releaseFollowUp();
   await remaining;
   assert.equal(runtime.jobs.size, 0);
-  assert.equal(bridgeClosed, true);
+  assert.equal(bridgeClosed, false);
   assert.deepEqual(fallbacks, [], "a delivered final reply must not be posted twice");
   silentRuntime = true;
-  system = "Updated instructions; earlier team memory is now absent.";
-  await rm(startMarker, { force: true });
   const warmSpawns = nativeSpawns, beforeWarmInitializations = initializations;
+  const externalBefore = httpInitializations, pid = await readFile(startMarker, "utf8");
+  assert.match(pid, /^\d+$/);
+  const echoCalls = (label) => ["local_fixture", "http_fixture"].map((fixture) => ({
+    namespace: `mcp__${fixture}`, name: "echo", arguments: JSON.stringify({ text: `${label}-${fixture}` }),
+  }));
+  for (const label of ["warm-one", "warm-two"]) {
+    const pending = [];
+    const before = modelInputs.length;
+    scriptedCalls = echoCalls(label);
+    await runtime.run({ agent, config: agent.config, effort: pick.id,
+      signal: AbortSignal.timeout(20_000), workingUntil: (activity) => { pending.push(activity); } });
+    await Promise.all(pending);
+    const outputs = modelInputs.slice(before).at(-1).input.filter((item) => item.type === "function_call_output");
+    for (const fixture of ["local_fixture", "http_fixture"])
+      assert.ok(JSON.stringify(outputs).includes(`${label}-${fixture}`), `${fixture} must answer its warm echo call`);
+  }
+  assert.equal(nativeSpawns, warmSpawns, "unchanged turns must reuse the same App Server");
+  assert.equal(runtimeBridges, 1, "unchanged turns must reuse the same Buzz bridge");
+  assert.equal(initializations, beforeWarmInitializations, "unchanged turns must reuse Codex's Buzz MCP session");
+  assert.equal(await readFile(startMarker, "utf8"), pid, "warm turns must reuse the same external stdio MCP PID");
+  assert.equal(httpInitializations, externalBefore, "warm turns must not reinitialize external HTTP MCP");
+  assert.equal(httpSessionsUsed.length, 2);
+  assert.ok(httpSessionsUsed[0]);
+  assert.equal(httpSessionsUsed[0], httpSessionsUsed[1], "warm external HTTP calls must share a session");
+  console.log(`PASS: warm turns reused external stdio MCP PID ${pid}, HTTP MCP session ${httpSessionsUsed[0]}, and the Buzz bridge.`);
+
+  system = "Updated instructions; earlier team memory is now absent.";
   const beforeUpdate = modelInputs.length;
   const silentActivity = [];
   await runtime.run({ agent, config: agent.config,
     signal: AbortSignal.timeout(20_000), workingUntil: (pending) => { silentActivity.push(pending); } });
   await Promise.all(silentActivity);
   assert.equal(modelInputs[beforeUpdate].reasoning?.effort, "high", "an unpicked follow-up must use the local default again");
-  assert.equal(nativeSpawns, warmSpawns, "a follow-up must reuse its Codex process");
-  assert.equal(runtimeBridges, 2, "each turn must receive its own Buzz bridge");
-  assert.ok(initializations > beforeWarmInitializations, "Codex must initialize its new Buzz bridge");
-  await access(startMarker);
+  assert.equal(nativeSpawns, warmSpawns + 1, "a changed effort must reopen the thread");
+  assert.equal(runtimeBridges, 2);
+  assert.notEqual(await readFile(startMarker, "utf8"), pid);
   assert.ok(developerText(modelInputs[beforeUpdate]).includes(system), "updated context must reach the same saved thread");
   const latestDeveloper = (body) => body.input.filter((item) => item.role === "developer").at(-1)
     .content.map((part) => part.text ?? "").join("\n");
@@ -381,10 +456,11 @@ try {
   await rm(startMarker);
   await writeFile(join(temporaryDirectory, "config.toml"), configText.replace("enabled = true", "enabled = false"));
   const beforeClear = modelInputs.length, clearing = [];
-  await runtime.run({ agent: { key: "fixture" }, config: settings({ workspace: temporaryDirectory }),
+  await runtime.run({ agent, config: agent.config,
     signal: AbortSignal.timeout(20_000), workingUntil: (pending) => { clearing.push(pending); } });
   await Promise.all(clearing);
-  assert.equal(nativeSpawns, warmSpawns, "a changed MCP setting can be applied in the reused process");
+  assert.equal(nativeSpawns, warmSpawns + 2, "a changed MCP setting must reopen the thread");
+  assert.equal(runtimeBridges, 3);
   await assert.rejects(access(startMarker), "the resumed thread must honor the newly disabled MCP server");
   assert.ok(latestDeveloper(modelInputs[beforeClear]).includes("including values that are now empty or absent"));
   assert.equal(latestDeveloper(modelInputs[beforeClear]).includes("Updated instructions"), false);
@@ -397,7 +473,7 @@ try {
   assert.equal(developerText(modelInputs[beforeOnce]).split(system).length - 1, 1);
   assert.equal(values.size, 1, "standalone execution must not create a saved conversation binding");
   assert.equal(runtime.jobs.size, 0);
-  assert.equal(nativeSpawns, warmSpawns + 1, "standalone execution must own its process");
+  assert.equal(nativeSpawns, warmSpawns + 3, "standalone execution must own its process");
   assert.deepEqual(fallbacks, [], "a standalone turn has no implicit publication destination");
 
   const contextAgent = { ...agent, key: "context-smoke" };
@@ -431,8 +507,8 @@ try {
   const cleared = contextInputs[4].slice(contextInputs[4].lastIndexOf(replacement));
   assert.ok(cleared.includes("including values that are now empty or absent"));
   assert.equal(cleared.includes(updatedContext), false, "the latest replacement must clear the update");
-  console.log("PASS: real Codex reads and publishes, blocks an unrelated write, applies per-turn thinking then restores the default, reuses a conversation process with fresh bridges and MCP configuration, resumes oversized history, isolates live/saved Activity reads, survives delivery expiry, releases final-reply activity before cleanup, and executes standalone Attention without a saved binding or fallback destination.");
-  console.log("PASS: additionalContext omitted, omitted, sent, omitted after process restart, sent to clear. Codex retained the update on the resumed turn and received startup instructions once in both conversational and standalone turns.");
+  console.log("PASS: a disk MCP toggle reopens the saved thread and disables the server. Loaded model/effort overrides stick, and the plugin reopens on effort changes to restore the resolved default.");
+  console.log("PASS: warm context dedup, update, and clear, persistence across restart, turn-gated Buzz publication, approval policy, live/saved Activity reads, delivery handoff, and standalone execution.");
 } catch (error) {
   console.error(error.message);
   // This environment contains only fixture servers, so stderr has no user configuration.

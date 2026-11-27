@@ -34,7 +34,7 @@ export function answer(message) {
 
 // The same responder is imported by the HTTP fixture; do not read stdin then.
 if (process.argv[1] && import.meta.url === new URL(process.argv[1], "file://").href) {
-  if (process.env.MCP_TEST_START_MARKER) writeFileSync(process.env.MCP_TEST_START_MARKER, "stdio server started");
+  if (process.env.MCP_TEST_START_MARKER) writeFileSync(process.env.MCP_TEST_START_MARKER, String(process.pid));
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
     try {

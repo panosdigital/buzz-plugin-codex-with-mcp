@@ -11,6 +11,7 @@ const MODEL_CATALOG_TTL_MS = 15_000;
 const IDLE_PROCESS_MS = 2 * 60_000;
 const MAX_PROCESS_AGE_MS = 10 * 60_000;
 const MAX_IDLE_PROCESSES = 4;
+const MCP_CALL_MATCH_MS = 5000;
 
 class FrameTooLarge extends Error {
   constructor() { super("Codex output exceeded the frame limit."); }
@@ -20,6 +21,110 @@ function asError(problem) {
   if (problem instanceof Error) return problem;
   return new Error(typeof problem === "string" ? problem
     : typeof problem?.message === "string" ? problem.message : "An unexpected host error occurred.");
+}
+
+function stableJson(value) {
+  return JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
+    ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]])) : item);
+}
+
+function supportsTurnMetadata(userAgent) {
+  // 0.172.0 is the verified protocol floor for matching MCP call metadata to
+  // App Server item notifications. Older clients keep a fresh bridge per turn.
+  const version = /^buzz_codex_mcp\/(\d+)\.(\d+)\.(\d+) /.exec(userAgent);
+  return !!version && (Number(version[1]) > 0 || Number(version[2]) >= 172);
+}
+
+class BuzzTurnTools {
+  constructor(tools, signal, verify) {
+    this.tools = tools;
+    this.signal = signal;
+    this.verify = verify;
+    this.calls = new Map();
+    this.waiters = new Set();
+    this.inFlight = new Set();
+  }
+
+  check() {
+    this.signal.throwIfAborted();
+    if (this.finished) throw new Error("This Buzz tool bridge's Codex turn ended.");
+  }
+
+  started(turnId) {
+    this.turnId = turnId;
+    for (const wake of this.waiters) wake();
+  }
+
+  observe({ turnId, item }, completed) {
+    if (this.finished || !this.verify || !this.turnId || this.turnId !== turnId ||
+        item?.type !== "mcpToolCall" || item.server !== BRIDGE_NAME) return;
+    if (completed) this.calls.set(item.id, { used: true });
+    else if (!this.calls.has(item.id))
+      this.calls.set(item.id, { name: item.tool, arguments: stableJson(item.arguments ?? {}) });
+    for (const wake of this.waiters) wake();
+  }
+
+  finish() {
+    this.finished = true;
+    for (const wake of this.waiters) wake();
+    this.calls.clear();
+  }
+
+  async drain() {
+    if (!this.inFlight.size || this.signal.reason?.name === "AbortError") return;
+    let stopWaiting;
+    const stopped = new Promise((resolve) => {
+      stopWaiting = () => { if (this.signal.reason?.name === "AbortError") resolve(); };
+      this.signal.addEventListener("abort", stopWaiting, { once: true });
+    });
+    try { await Promise.race([Promise.allSettled(this.inFlight), stopped]); }
+    finally { this.signal.removeEventListener("abort", stopWaiting); }
+  }
+
+  async handle(message) {
+    this.check();
+    if (message?.method !== "tools/call") return this.tools(message);
+    if (!this.threadId) throw new Error("No active Codex turn for this Buzz tool call.");
+    if (this.verify) await this.authorize(message.params);
+    this.check();
+    const pending = this.tools(message);
+    this.inFlight.add(pending);
+    try { return await pending; }
+    finally { this.inFlight.delete(pending); }
+  }
+
+  async authorize(params) {
+    // The HTTP and stdout messages cross different host channels. Bind a
+    // waiting call to this turn object even if its HTTP message arrives first.
+    const { callId, "x-codex-turn-metadata": meta } = params?._meta ?? {};
+    const mismatch = new Error("Buzz tool call does not match an active Codex call.");
+    if (typeof callId !== "string" || typeof meta?.turn_id !== "string" || meta.thread_id !== this.threadId)
+      throw mismatch;
+    const find = () => {
+      this.check();
+      if (this.turnId && this.turnId !== meta.turn_id) throw mismatch;
+      return this.calls.get(callId);
+    };
+    if (!find()) {
+      await new Promise((resolve, reject) => {
+        const settle = (callback, value) => {
+          clearTimeout(timer);
+          this.waiters.delete(wake);
+          callback(value);
+        };
+        const wake = () => {
+          try { if (find()) settle(resolve); }
+          catch (error) { settle(reject, error); }
+        };
+        const timer = setTimeout(() => settle(reject, mismatch), MCP_CALL_MATCH_MS);
+        this.waiters.add(wake);
+      });
+    }
+    const call = find();
+    if (!call || call.used || call.name !== params.name || call.arguments !== stableJson(params.arguments ?? {}))
+      throw mismatch;
+    call.used = true;
+  }
 }
 
 export function settings(raw = {}) {
@@ -156,10 +261,11 @@ export class CodexRpc {
       await this.process.kill();
       throw this.failure;
     }
-    await this.request("initialize", {
+    const initialized = await this.request("initialize", {
       clientInfo: { name: "buzz_codex_mcp", title: "Codex with MCP", version: PLUGIN_VERSION },
       capabilities: { experimentalApi: true },
     });
+    this.supportsTurnMetadata = supportsTurnMetadata(initialized?.userAgent);
     await this.send({ method: "initialized" });
     return this;
   }
@@ -638,34 +744,86 @@ export class CodexMcpRuntime {
     idle.off();
     // Keep a closing process in the map so a follow-up waits for its exit
     // before resuming the same saved thread in a new process.
-    idle.closing ??= idle.rpc.close().finally(() => this.idle.delete(key));
+    idle.closing ??= this.closeEntry(idle).finally(() => this.idle.delete(key));
     return idle.closing;
   }
 
-  async takeIdle(key, cwd, sandbox) {
+  async releaseThread(entry) {
+    const { opened, rpc } = entry;
+    entry.opened = undefined;
+    const threadId = opened?.thread?.id;
+    if (!threadId || rpc.failure) return false;
+    const result = await rpc.request("thread/unsubscribe", { threadId }, 5000)
+      .catch(() => undefined);
+    return result?.status === "unsubscribed" || result?.status === "notLoaded";
+  }
+
+  closeBridge(entry) {
+    const bridge = entry.bridge;
+    entry.bridge = undefined;
+    if (!entry.bridgeClosed) return bridge?.close();
+  }
+
+  async closeEntry(entry) {
+    if (entry.key) await this.releaseThread(entry);
+    const results = await Promise.allSettled([entry.rpc.close(), this.closeBridge(entry)]);
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed) throw failed.reason;
+  }
+
+  async openBridge(entry) {
+    const bridge = await this.host.serveMcp((message) => {
+      if (!entry.tools || entry.bridgeClosed)
+        throw new Error("This Buzz tool bridge has no active Codex turn.");
+      return entry.tools.handle(message);
+    }, { sharedSession: true });
+    entry.bridge = bridge;
+    void bridge.closed.then(() => {
+      if (entry.bridge !== bridge) return;
+      entry.bridgeClosed = true;
+      if (entry.onBridgeClosed) entry.onBridgeClosed();
+      else if (this.idle.get(entry.key) === entry) void this.closeIdle(entry.key).catch(() => {});
+    });
+  }
+
+  async takeIdle(key, cwd, sandbox, threadId) {
     const idle = this.idle.get(key);
     if (!idle) return;
-    if (idle.closing || idle.rpc.failure || idle.expiresAt <= Date.now() || idle.cwd !== cwd || idle.sandbox !== sandbox) {
+    if (idle.closing || idle.rpc.failure || idle.bridgeClosed || idle.expiresAt <= Date.now() ||
+        idle.cwd !== cwd || idle.sandbox !== sandbox || idle.threadId !== threadId) {
       await this.closeIdle(key);
       return;
     }
     this.idle.delete(key);
     clearTimeout(idle.timer);
     idle.off();
-    return idle.rpc;
+    return idle;
   }
 
-  keepIdle(key, agent, cwd, sandbox, rpc) {
+  keepIdle(key, entry) {
+    const { rpc } = entry;
     const now = Date.now();
     // Codex can cache its account internally. Cap reuse even in a busy conversation.
     const expiresAt = Math.min(now + IDLE_PROCESS_MS, rpc.openedAt + MAX_PROCESS_AGE_MS);
-    if (this.disposed || rpc.failure || expiresAt <= now || this.idle.size >= MAX_IDLE_PROCESSES) return false;
+    if (this.disposed || rpc.failure || entry.bridgeClosed || expiresAt <= now || this.idle.size >= MAX_IDLE_PROCESSES)
+      return false;
     const close = () => { void this.closeIdle(key)?.catch(() => {}); };
     const timer = setTimeout(close, expiresAt - now);
     timer.unref?.();
     const off = rpc.subscribe(({ method }) => { if (method === "connection/closed") close(); });
-    this.idle.set(key, { agent, cwd, sandbox, rpc, timer, off, expiresAt });
+    Object.assign(entry, { timer, off, expiresAt });
+    this.idle.set(key, entry);
     return true;
+  }
+
+  async executionConfig(rpc, cwd, config) {
+    const account = await rpc.request("account/read", { refreshToken: false });
+    const { config: normalized } = await rpc.request("config/read", { cwd });
+    // Compare effective settings, including inherited sandbox options and
+    // external MCP credentials/tool restrictions. Keep the comparison in memory.
+    const signature = stableJson({ account, normalized, model: config.model || normalized.model,
+      effort: config.effort || normalized.model_reasoning_effort });
+    return { account, normalized, signature };
   }
   async transcript(saved, signal) {
     const result = await readTranscript(this.host, saved, signal);
@@ -765,11 +923,20 @@ export class CodexMcpRuntime {
   }
 
   async turn(delivery, conversation, config, key, signal, controller, answered, standalonePrompt) {
-    let rpc, bridge, cwd, prompt, threadId, turnId, stopping;
-    let accepted = false, finished = false, finalSent = false, finalSendFailed = false;
+    let entry, gate, prompt, threadId, turnId, stopping;
+    let accepted = false, finalSent = false, finalSendFailed = false;
     let succeeded = false;
     let unsubscribe = () => {};
+    const finishTools = () => {
+      gate?.finish();
+      if (entry) {
+        entry.tools = undefined;
+        entry.onBridgeClosed = undefined;
+      }
+    };
     const stop = () => {
+      finishTools();
+      const rpc = entry?.rpc;
       stopping ??= (async () => {
         try {
           if (threadId && turnId)
@@ -783,17 +950,47 @@ export class CodexMcpRuntime {
     signal.addEventListener("abort", stop, { once: true });
     try {
       signal.throwIfAborted();
-      cwd = await this.host.resolveDirectory(config.workspace.trim());
+      const cwd = await this.host.resolveDirectory(config.workspace.trim());
       signal.throwIfAborted();
       const saved = conversation ? this.store.read(key) : undefined;
-      if (saved && saved.cwd !== cwd)
+      if (saved && saved.cwd !== cwd) {
+        await this.closeIdle(key);
         throw new Error("The workspace changed. Use New session before running in another workspace.");
+      }
+      const runConfig = { ...config, model: delivery.model || config.model, effort: delivery.effort || config.effort };
+      const discard = async () => {
+        const previous = entry;
+        entry = undefined;
+        await this.closeEntry(previous);
+      };
+      const openFresh = async () => {
+        signal.throwIfAborted();
+        entry = { agent: delivery.agent.key, key, cwd, sandbox: config.sandbox,
+          rpc: new CodexRpc(this.host.spawn.bind(this.host), { cwd }) };
+        await this.openBridge(entry);
+        signal.throwIfAborted();
+        await entry.rpc.open();
+        signal.throwIfAborted();
+        return this.executionConfig(entry.rpc, cwd, runConfig);
+      };
+      if (conversation) entry = await this.takeIdle(key, cwd, config.sandbox, saved?.threadId);
+      signal.throwIfAborted();
+      let execution;
+      if (entry) {
+        // Failure or a changed configuration is recoverable until a turn is
+        // sent. Close the old process before resuming its saved thread.
+        execution = await this.executionConfig(entry.rpc, cwd, runConfig).catch(() => undefined);
+        signal.throwIfAborted();
+        if (!execution || entry.rpc.failure || entry.bridgeClosed || entry.signature !== execution.signature) {
+          await discard();
+        }
+      }
+      if (!entry) execution = await openFresh();
+      signal.throwIfAborted();
       const tools = this.kit.tools(delivery.agent, conversation, {
         read: (path) => { signal.throwIfAborted(); return this.host.readFile(path, { cwd }); },
       });
-      bridge = await this.host.serveMcp(async (message) => {
-        signal.throwIfAborted();
-        if (finished) throw new Error("This Buzz tool bridge's Codex turn ended.");
+      const invoke = async (message) => {
         const call = message?.params;
         const final = message?.method === "tools/call" && ["send", "reply_in_subthread"].includes(call?.name) &&
           call.arguments?.final === true;
@@ -804,90 +1001,120 @@ export class CodexMcpRuntime {
         if (final) {
           if (result?.result && !result.result.isError && !result.error) {
             finalSent = true;
-            answered();
+            if (!signal.aborted) answered();
           } else finalSendFailed = true;
         }
         return result;
-      }, { sharedSession: true });
-      void bridge.closed.then(() => {
-        if (!finished) controller.abort(new Error("The Buzz tool bridge closed."));
-      });
-      signal.throwIfAborted();
-      // Codex connects through threadParams. Do not also start the native
-      // shell helper: Buzz messaging is supplied through Codex's MCP client.
-      if (conversation) rpc = await this.takeIdle(key, cwd, config.sandbox);
-      signal.throwIfAborted();
-      if (!rpc) {
-        rpc = new CodexRpc(this.host.spawn.bind(this.host), { cwd });
-        await rpc.open();
-      }
-      signal.throwIfAborted();
-      const account = await rpc.request("account/read", { refreshToken: false });
-      if (!account.account && account.requiresOpenaiAuth !== false)
-        throw new Error("Sign into your local Codex CLI, then try this agent again.");
-      const { config: normalized } = await rpc.request("config/read", { cwd });
+      };
+      const bridgeLost = () => controller.abort(new Error("The Buzz tool bridge closed."));
       const system = await this.kit.systemPrompt(delivery, {
         scope: config.scope, cwd, instructions: config.instructions,
       });
       const systemDigest = conversation ? await digestSystem(system) : undefined;
       signal.throwIfAborted();
       const updateContext = saved && saved.systemDigest !== systemDigest;
-      const runConfig = { ...config, model: delivery.model || config.model, effort: delivery.effort || config.effort };
-      const params = threadParams(runConfig, cwd, system + (conversation ?
+      const instructions = system + (conversation ?
         "\nUse the Buzz MCP send tool with final:true for your final reply. " +
         "Use Buzz MCP tools for messaging rather than shell commands. " +
         "If you do not send a final reply with a tool, your final assistant text is posted automatically."
         : "\nThis is a standalone turn with no default Buzz destination. " +
-        "Use Buzz MCP tools with an explicit destination if reporting is required. Final assistant text is not posted automatically."),
-      normalized, bridge);
+        "Use Buzz MCP tools with an explicit destination if reporting is required. Final assistant text is not posted automatically.");
       if (!conversation) {
         const text = await standalonePrompt();
         signal.throwIfAborted();
         if (text === undefined || (delivery.current && !delivery.current())) return;
         prompt = { text: this.kit.standalonePrompt(delivery.agent, text) };
       }
-      // Keep history in Codex; returning it here can exceed the RPC frame
-      // limit. Activity reads it separately through the paginated endpoints.
-      const opened = saved
-        ? await rpc.request("thread/resume", { ...params, threadId: saved.threadId, excludeTurns: true })
-        : await rpc.request("thread/start", { ...params, ...(!conversation ? { ephemeral: true } : {}) });
-      signal.throwIfAborted();
-      threadId = opened.thread?.id;
-      if (!threadId) throw new Error("Codex did not return a conversation ID.");
-      const live = { rpc, threadId };
-      if (conversation) this.connections.set(key, live);
+      const load = async ({ account, normalized, signature }) => {
+        if (!account.account && account.requiresOpenaiAuth !== false)
+          throw new Error("Sign into your local Codex CLI, then try this agent again.");
+        if (!entry.bridge) await this.openBridge(entry);
+        signal.throwIfAborted();
+        const { rpc, bridge } = entry;
+        entry.signature = signature;
+        gate = new BuzzTurnTools(invoke, signal, !!conversation && rpc.supportsTurnMetadata);
+        entry.tools = gate;
+        if (!entry.opened) {
+          entry.onBridgeClosed = bridgeLost;
+          if (entry.bridgeClosed) bridgeLost();
+          signal.throwIfAborted();
+          const params = threadParams(runConfig, cwd, instructions, normalized, bridge);
+          // Returning history here can exceed the RPC frame limit. Activity
+          // reads it separately through the paginated endpoints.
+          entry.opened = saved
+            ? await rpc.request("thread/resume", { ...params, threadId: saved.threadId, excludeTurns: true })
+            : await rpc.request("thread/start", { ...params, ...(!conversation ? { ephemeral: true } : {}) });
+        }
+        signal.throwIfAborted();
+        threadId = entry.opened?.thread?.id;
+        if (!threadId) throw new Error("Codex did not return a conversation ID.");
+        entry.threadId = threadId;
+      };
+      const wasLoaded = !!entry.opened;
+      await load(execution);
       prompt ??= await this.kit.turnPrompt(delivery, conversation, { cursor: saved?.cursor });
       signal.throwIfAborted();
+      if (delivery.current && !delivery.current()) { delivery.ignored?.(); return; }
+      if (wasLoaded && (entry.bridgeClosed || entry.rpc.failure)) {
+        // The bridge or process can disappear while Buzz prepares the prompt.
+        // Reuse the preparation, including its queued notes, on fresh setup.
+        finishTools();
+        threadId = undefined;
+        await discard();
+        await load(await openFresh());
+        if (delivery.current && !delivery.current()) { delivery.ignored?.(); return; }
+      }
+      const { rpc, opened } = entry;
+      const live = { rpc, threadId };
+      if (conversation) this.connections.set(key, live);
+      entry.onBridgeClosed = bridgeLost;
       let finalText = "";
       let resolveTurn, rejectTurn;
       const completed = new Promise((resolve, reject) => { resolveTurn = resolve; rejectTurn = reject; });
       // Observe failures even if turn/start itself fails before we await completion.
       void completed.catch(() => {});
       unsubscribe = rpc.subscribe(({ method, params: event }) => {
-        if (method === "connection/closed") { rejectTurn(new Error(event.message)); return; }
-        if (event?.threadId !== threadId) return;
-        if (method === "turn/started") live.turnId = turnId = event.turn?.id;
+        if (method === "connection/closed") {
+          finishTools();
+          rejectTurn(new Error(event.message));
+          return;
+        }
+        if (event?.threadId !== threadId || !gate.threadId || live.completed) return;
+        if (method === "turn/started" && !turnId && event.turn?.id) {
+          live.turnId = turnId = event.turn.id;
+          gate.started(turnId);
+        }
+        if (event.turnId && event.turnId !== turnId) return;
+        if (method === "item/started") gate.observe(event, false);
         if (method === "item/completed") {
+          gate.observe(event, true);
           if (event.item?.type === "agentMessage") {
             if (event.item.phase == null || event.item.phase === "final_answer") finalText = event.item.text ?? "";
           }
           else if (event.item?.type) delivery.step?.(event.item.type);
         }
         if (method === "turn/completed") {
+          if (turnId && event.turn?.id !== turnId) return;
+          finishTools();
           live.completed = true;
           live.turnId = undefined;
           if (event.turn?.status === "completed") resolveTurn();
           else rejectTurn(new Error(event.turn?.error?.message || `Codex turn ${event.turn?.status ?? "failed"}.`));
         }
       });
-      if (delivery.current && !delivery.current()) { delivery.ignored?.(); return; }
       // Codex can persist an update even if the turn is interrupted or loses
       // its RPC reply. Invalidate the old digest so a retry can restore it.
       if (updateContext && saved.systemDigest !== undefined)
         this.store.write(key, { ...saved, systemDigest: undefined });
+      gate.threadId = threadId;
       const started = await rpc.request("turn/start", turnParams(opened, prompt.text, updateContext ? system : undefined));
+      if (turnId && started.turn?.id && started.turn.id !== turnId)
+        throw new Error("Codex returned a different active turn ID.");
       turnId = started.turn?.id ?? turnId;
-      if (!live.completed) live.turnId = turnId;
+      if (!live.completed) {
+        live.turnId = turnId;
+        gate.started(turnId);
+      }
       accepted = true;
       const binding = { threadId, cwd, cursor: prompt.cursor, label: conversation?.where, at: Date.now(),
         systemDigest: updateContext ? undefined : saved?.systemDigest };
@@ -895,6 +1122,7 @@ export class CodexMcpRuntime {
       this.changed();
       delivery.acknowledged?.();
       await completed;
+      if (conversation) await gate.drain();
       signal.throwIfAborted();
       if (conversation && binding.systemDigest !== systemDigest)
         this.store.write(key, { ...binding, systemDigest });
@@ -905,42 +1133,44 @@ export class CodexMcpRuntime {
       }
       succeeded = true;
     } catch (problem) {
+      finishTools();
       const error = asError(signal.aborted ? signal.reason : problem);
       if (conversation && (!signal.aborted || signal.reason?.name !== "AbortError")) {
-        // Do not add process stderr, MCP configuration or authentication material.
-        await this.kit.reply(delivery.agent, conversation,
-          `Codex with MCP could not finish: ${error.message}`, { notifyOwner: true });
+        await gate?.drain();
+        if (!finalSent) {
+          // Do not add process stderr, MCP configuration or authentication material.
+          await this.kit.reply(delivery.agent, conversation,
+            `Codex with MCP could not finish: ${error.message}`, { notifyOwner: true });
+        }
       }
       throw error;
     } finally {
-      finished = true;
-      if (conversation && this.connections.get(key)?.rpc === rpc) this.connections.delete(key);
+      finishTools();
+      if (conversation && this.connections.get(key)?.rpc === entry?.rpc) this.connections.delete(key);
       if (!accepted) prompt?.restore?.();
       unsubscribe();
       signal.removeEventListener("abort", stop);
-      let released = false;
+      let kept = false;
       try {
-        if (stopping) await stopping;
-        else if (threadId) await cleanTerminals(rpc, threadId);
-        if (conversation && succeeded && !signal.aborted && !this.disposed) {
-          // A loaded subscription can ignore resume overrides. Release it
-          // before closing the old bridge and accepting a new delivery.
-          const result = await rpc.request("thread/unsubscribe", { threadId }, 5000).catch(() => undefined);
-          released = result?.status === "unsubscribed" || result?.status === "notLoaded";
+        try {
+          if (stopping) await stopping;
+          else if (threadId && !entry.rpc.failure) await cleanTerminals(entry.rpc, threadId);
+          if (conversation && succeeded && !signal.aborted && !entry.bridgeClosed) {
+            if (entry.rpc.supportsTurnMetadata) kept = this.keepIdle(key, entry);
+            else {
+              const released = await this.releaseThread(entry);
+              await this.closeBridge(entry);
+              if (released && !signal.aborted) kept = this.keepIdle(key, entry);
+            }
+          }
+        } finally {
+          try { if (!kept && entry) await this.closeEntry(entry); }
+          finally { if (conversation) await gate?.drain(); }
         }
       } catch (problem) {
         const error = asError(problem);
         error.cleanupFailure = true;
         throw error;
-      } finally {
-        let kept = false;
-        try {
-          await bridge?.close();
-          if (released && !signal.aborted)
-            kept = this.keepIdle(key, delivery.agent.key, cwd, config.sandbox, rpc);
-        } finally {
-          if (!kept) await rpc?.close();
-        }
       }
     }
   }

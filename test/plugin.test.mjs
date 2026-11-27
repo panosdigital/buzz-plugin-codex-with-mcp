@@ -66,7 +66,8 @@ function settingsView(f) {
 }
 
 function fixture({ complete = true, fail, interceptTurnStart, finalSend = false, normalized = {}, resolved = {},
-  modelPages = [], turnPages = [], itemPages = {}, resumeTurns = [] } = {}) {
+  modelPages = [], turnPages = [], itemPages = {}, resumeTurns = [],
+  account = { account: { type: "chatgpt" } }, version = "0.172.0" } = {}) {
   const storage = new MemoryStorage();
   const calls = [], processes = [], bridges = [], replies = [], prompts = [], turns = [];
   const starts = new Map();
@@ -78,7 +79,11 @@ function fixture({ complete = true, fail, interceptTurnStart, finalSend = false,
       const closed = deferred();
       const bridge = { url: `http://127.0.0.1:${1000 + bridges.length}/mcp`,
         headers: [{ name: "Authorization", value: "Bearer bridge-secret" }],
-        closed: closed.promise, handler, closeCount: 0,
+        closed: closed.promise, rawHandler: async (message) => handler(message), closeCount: 0,
+        async handler(message) {
+          if (message.method === "tools/call" && bridge.turn) return bridge.turn.callTool(message);
+          return bridge.rawHandler(message);
+        },
         async close() { bridge.closeCount++; closed.resolve(); } };
       bridges.push(bridge);
       return bridge;
@@ -87,6 +92,8 @@ function fixture({ complete = true, fail, interceptTurnStart, finalSend = false,
       const exit = deferred();
       let bridge = bridges.at(-1);
       let buffer = "";
+      let turnCount = 0;
+      let threadId = "thread-1";
       let modelPage = 0;
       let turnPage = 0;
       const itemOffsets = new Map();
@@ -94,12 +101,6 @@ function fixture({ complete = true, fail, interceptTurnStart, finalSend = false,
         const text = JSON.stringify(message) + "\n";
         // Exercise split UTF-8-decoded stdout chunks and multiple frames.
         options.onStdout(text.slice(0, 7)); options.onStdout(text.slice(7));
-      };
-      const finish = async (text = "Result from Codex") => {
-        if (finalSend) await bridge.handler({ id: 90, method: "tools/call",
-          params: { name: "send", arguments: { content: "Sent through Buzz", final: true } } });
-        send({ method: "item/completed", params: { threadId: "thread-1", item: { type: "agentMessage", text } } });
-        send({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed" } } });
       };
       const process = {
         exited: exit.promise, options, ended: false, send,
@@ -110,10 +111,14 @@ function fixture({ complete = true, fail, interceptTurnStart, finalSend = false,
             const message = JSON.parse(buffer.slice(0, at)); buffer = buffer.slice(at + 1);
             calls.push(message);
             if (!message.method || message.id == null) continue;
-            if (message.method === fail) { send({ id: message.id, error: { message: "Fixture failure" } }); continue; }
+            if (message.method === fail || (typeof fail === "function" && fail(message))) {
+              send({ id: message.id, error: { message: "Fixture failure" } });
+              continue;
+            }
             if (message.method === "turn/start" && interceptTurnStart?.(message, send)) continue;
             let result = {};
-            if (message.method === "account/read") result = { account: { type: "chatgpt" } };
+            if (message.method === "initialize") result = { userAgent: `buzz_codex_mcp/${version} (fixture)` };
+            if (message.method === "account/read") result = account;
             if (message.method === "config/read") result = { config: normalized };
             if (message.method === "model/list") result = modelPages[modelPage++] ?? { data: [], nextCursor: null };
             if (message.method === "thread/turns/list") result = turnPages[turnPage++] ?? { data: [], nextCursor: null };
@@ -126,19 +131,45 @@ function fixture({ complete = true, fail, interceptTurnStart, finalSend = false,
             if (["thread/start", "thread/resume"].includes(message.method)) {
               const url = message.params.config?.mcp_servers?.[BRIDGE_NAME]?.url;
               bridge = bridges.find((candidate) => candidate.url === url);
+              threadId = message.params.threadId ?? "thread-1";
               result = {
-                thread: { id: "thread-1", turns: message.method === "thread/resume" && !message.params.excludeTurns ? resumeTurns : [] },
+                thread: { id: threadId, turns: message.method === "thread/resume" && !message.params.excludeTurns ? resumeTurns : [] },
                 model: message.params.model || normalized.model || "server-default-model",
                 reasoningEffort: message.params.config?.model_reasoning_effort ?? normalized.model_reasoning_effort ?? null,
                 ...resolved,
               };
             }
             if (message.method === "thread/unsubscribe") result = { status: "unsubscribed" };
-            if (message.method === "turn/start") result = { turn: { id: "turn-1" } };
+            if (message.method === "turn/start") result = { turn: { id: `turn-${++turnCount}` } };
             if (message.method === "thread/backgroundTerminals/list") result = { data: [], nextCursor: null };
             send({ id: message.id, result });
             if (message.method === "turn/start") {
-              turns.push({ finish, process, message });
+              const turnId = result.turn.id;
+              send({ method: "turn/started", params: { threadId, turn: result.turn } });
+              let callCount = 0;
+              const prepareTool = (request) => {
+                const callId = `call-${++callCount}`;
+                const { name, arguments: args } = request.params;
+                const wire = { ...request, params: { ...request.params,
+                  _meta: { callId, "x-codex-turn-metadata": { thread_id: threadId, turn_id: turnId } } } };
+                const announce = () => send({ method: "item/started", params: { threadId, turnId,
+                  item: { id: callId, type: "mcpToolCall", server: BRIDGE_NAME, tool: name, arguments: args } } });
+                return { wire, announce };
+              };
+              const callTool = (request) => {
+                const { wire, announce } = prepareTool(request);
+                announce();
+                return bridge.rawHandler(wire);
+              };
+              const finish = async (text = "Result from Codex") => {
+                if (finalSend) await callTool({ id: 90, method: "tools/call",
+                  params: { name: "send", arguments: { content: "Sent through Buzz", final: true } } });
+                send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", text } } });
+                send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+              };
+              const turn = { finish, process, message, callTool, prepareTool };
+              if (bridge) bridge.turn = turn;
+              turns.push(turn);
               starts.get(turns.length)?.resolve();
               if (complete) queueMicrotask(() => void finish());
             }
@@ -393,7 +424,7 @@ test("accepted work and its working hold outlive the delivery deadline", async (
   assert.equal(finished, true);
   assert.equal(f.replies[0].text, "Result from Codex");
   assert.equal(f.runtime.jobs.size, 0);
-  assert.equal(f.bridges[0].closeCount, 1);
+  assert.equal(f.bridges[0].closeCount, 0);
 });
 
 test("accepted queued deliveries return promptly and survive expiry without overlapping turns", { timeout: 2000 }, async (t) => {
@@ -412,7 +443,7 @@ test("accepted queued deliveries return promptly and survive expiry without over
   assert.equal(f.turns.length, 2, "a separate conversation can proceed while this queue waits");
   await f.turns[0].finish();
   await f.started(3);
-  assert.equal(f.calls.filter((call) => call.method === "thread/resume").length, 1);
+  assert.equal(f.calls.filter((call) => call.method === "thread/resume").length, 0);
   await f.turns[1].finish();
   await f.turns[2].finish();
   await Promise.all(activity);
@@ -477,7 +508,7 @@ test("a failure after handover fails the working hold and reports the error", as
   assert.equal(f.bridges[0].closeCount, 1);
 });
 
-test("a complete turn keeps Codex warm and resumes with a fresh Buzz bridge and configuration", async (t) => {
+test("a completed turn reuses the loaded Codex thread and Buzz bridge", async (t) => {
   const normalized = { mcp_servers: { local: { command: "fixture", enabled: true } } };
   const f = fixture({ normalized });
   t.after(() => f.runtime.dispose());
@@ -485,7 +516,7 @@ test("a complete turn keeps Codex warm and resumes with a fresh Buzz bridge and 
   assert.equal(f.replies[0].text, "Result from Codex");
   assert.equal(f.acknowledged, 1);
   assert.equal(f.processes[0].ended, false);
-  assert.equal(f.bridges[0].closeCount, 1);
+  assert.equal(f.bridges[0].closeCount, 0);
   const saved = [...f.storage.values.values()][0];
   assert.equal(saved.includes("bridge-secret"), false);
   const { at, systemDigest, ...binding } = JSON.parse(saved);
@@ -493,22 +524,202 @@ test("a complete turn keeps Codex warm and resumes with a fresh Buzz bridge and 
   assert.match(systemDigest, /^[0-9a-f]{64}$/);
   assert.equal(saved.includes("Buzz prompt:"), false);
   assert.deepEqual(binding, { version: 1, threadId: "thread-1", cwd: "/home/test/.buzz", cursor: "cursor-1" });
-  normalized.mcp_servers.local.enabled = false;
   await f.run(f.delivery());
   assert.equal(f.processes.length, 1);
-  assert.equal(f.calls.filter((x) => x.method === "thread/resume").length, 1);
-  assert.equal(f.calls.filter((x) => x.method === "thread/unsubscribe").length, 2);
+  assert.equal(f.bridges.length, 1);
+  assert.equal(f.calls.filter((x) => x.method === "thread/resume").length, 0);
+  assert.equal(f.calls.filter((x) => x.method === "thread/unsubscribe").length, 0);
   assert.equal(f.calls.filter((x) => x.method === "config/read").length, 2);
   assert.equal(f.prompts[1].cursor, "cursor-1");
-  const servers = f.calls.find((x) => x.method === "thread/resume").params.config.mcp_servers;
-  assert.equal(servers[BRIDGE_NAME].url, f.bridges[1].url);
-  assert.equal(servers.local.enabled, false);
-  assert.equal(f.bridges[1].closeCount, 1);
-  await assert.rejects(f.bridges[0].handler({ method: "tools/list" }), /turn ended/);
+  await assert.rejects(f.bridges[0].handler({ method: "tools/list" }), /no active Codex turn/);
+  await f.runtime.dispose();
+  assert.equal(f.bridges[0].closeCount, 1);
+  assert.equal(f.calls.filter((x) => x.method === "thread/unsubscribe").length, 1);
 });
 
-test("an unsupported thread release falls back to a fresh process on the next turn", async () => {
-  const f = fixture({ fail: "thread/unsubscribe" });
+test("warm Buzz calls require a matching current-turn Codex item and execute at most once", async (t) => {
+  const f = fixture({ complete: false });
+  t.after(() => f.runtime.dispose());
+  const received = [];
+  f.kit.tools = (agent) => async (message) => {
+    received.push([agent.name, message.params.arguments]);
+    return { result: { content: [] } };
+  };
+  const first = f.run(f.delivery());
+  await f.started(1);
+  const bridge = f.bridges[0];
+  const request = { id: 90, method: "tools/call", params: { name: "send", arguments: { final: true, text: "first" } } };
+  await assert.rejects(bridge.rawHandler(request), /does not match/);
+  const firstTool = f.turns[0].prepareTool(request);
+  const early = bridge.rawHandler(firstTool.wire);
+  assert.deepEqual(received, []);
+  firstTool.announce();
+  await early;
+  await first;
+  await assert.rejects(bridge.rawHandler(firstTool.wire), /does not match/);
+  await f.turns[0].finish();
+  await assert.rejects(bridge.rawHandler(firstTool.wire), /no active Codex turn/);
+
+  const second = f.run(f.delivery({ agent: { key: "agent", name: "Second delivery" } }));
+  await f.started(2);
+  await assert.rejects(bridge.rawHandler(firstTool.wire), /does not match/);
+  const secondTool = f.turns[1].prepareTool({ ...request,
+    params: { name: "send", arguments: { text: "second", final: false } } });
+  secondTool.announce();
+  const edited = { ...secondTool.wire, params: { ...secondTool.wire.params, arguments: { text: "edited" } } };
+  await assert.rejects(bridge.rawHandler(edited), /does not match/);
+  await bridge.rawHandler(secondTool.wire);
+  const late = f.turns[1].prepareTool(request);
+  const unmatched = assert.rejects(bridge.rawHandler(late.wire), /turn ended/);
+  await f.turns[1].finish();
+  await unmatched;
+  await second;
+  assert.deepEqual(received, [["Tester", { final: true, text: "first" }],
+    ["Second delivery", { text: "second", final: false }]]);
+  assert.deepEqual(f.replies.map(({ text }) => text), ["Result from Codex"]);
+});
+
+test("Stop revokes a warm bridge while an admitted tool settles", async (t) => {
+  const f = fixture({ complete: false });
+  t.after(() => f.runtime.dispose());
+  const first = f.run(f.delivery());
+  await f.started(1);
+  await f.turns[0].finish();
+  await first;
+  const inFlight = deferred(), entered = deferred();
+  f.kit.tools = () => async () => { entered.resolve(); return inFlight.promise; };
+  const second = f.run(f.delivery());
+  await f.started(2);
+  const bridge = f.bridges[0];
+  const { wire, announce } = f.turns[1].prepareTool({ id: 90, method: "tools/call",
+    params: { name: "send", arguments: { final: true } } });
+  announce();
+  const calling = bridge.rawHandler(wire);
+  await entered.promise;
+  const stop = f.runtime.control({ key: "agent" }, { channelId: "channel" }, "interrupt");
+  await assert.rejects(bridge.rawHandler(wire), /no active Codex turn/);
+  await Promise.all([stop, second]);
+  assert.equal(f.processes[0].ended, true);
+  assert.equal(bridge.closeCount, 1);
+  assert.equal(f.runtime.idle.size, 0);
+  inFlight.resolve({ result: { content: [] } });
+  await calling;
+  assert.equal(f.replies.length, 1);
+});
+
+test("MCP edits invalidate the loaded thread, while a reorder preserves it", async (t) => {
+  const normalized = { mcp_servers: { local: { command: "fixture", enabled: true } } };
+  const f = fixture({ normalized });
+  t.after(() => f.runtime.dispose());
+  await f.run(f.delivery());
+  normalized.mcp_servers.local = { enabled: true, command: "fixture" };
+  await f.run(f.delivery());
+  assert.equal(f.processes.length, 1);
+  for (const servers of [
+    { local: { command: "fixture", enabled: false } },
+    { local: { command: "replacement", enabled: true, enabled_tools: ["echo"] } },
+    { remote: { url: "http://127.0.0.1/mcp", required: true } },
+    {},
+  ]) {
+    const old = f.processes.at(-1), bridge = f.bridges.at(-1);
+    normalized.mcp_servers = servers;
+    await f.run(f.delivery());
+    assert.equal(old.ended, true);
+    assert.equal(bridge.closeCount, 1);
+    const resume = f.calls.filter(({ method }) => method === "thread/resume").at(-1);
+    const { [BRIDGE_NAME]: buzz, ...external } = resume.params.config.mcp_servers;
+    assert.deepEqual(external, servers);
+    assert.equal(buzz.url, f.bridges.at(-1).url);
+  }
+  assert.equal(f.processes.length, 5);
+});
+
+test("a changed account or failed warm config read reopens the saved thread", async (t) => {
+  const account = { account: { type: "chatgpt", email: "first@example.test" } };
+  let failRead = false;
+  const f = fixture({ account, fail: ({ method }) => {
+    if (!failRead || method !== "config/read") return false;
+    failRead = false;
+    return true;
+  } });
+  t.after(() => f.runtime.dispose());
+  await f.run(f.delivery());
+  account.account.email = "second@example.test";
+  await f.run(f.delivery());
+  failRead = true;
+  await f.run(f.delivery());
+  assert.equal(f.processes.length, 3);
+  assert.equal(f.calls.filter(({ method }) => method === "thread/resume").length, 2);
+  assert.ok(f.processes.slice(0, 2).every(({ ended }) => ended));
+  assert.deepEqual(f.bridges.map(({ closeCount }) => closeCount), [1, 1, 0]);
+  assert.equal(f.restores, 0);
+  assert.equal(f.prompts.length, 3);
+});
+
+test("an idle bridge closure or changed saved binding drops the warm thread", async (t) => {
+  const f = fixture();
+  t.after(() => f.runtime.dispose());
+  await f.run(f.delivery());
+  await f.bridges[0].close();
+  await f.run(f.delivery());
+  const key = f.runtime.store.key("agent", "channel");
+  f.runtime.store.write(key, { ...f.runtime.store.read(key), threadId: "changed-thread-id" });
+  await f.run(f.delivery());
+  assert.deepEqual(f.calls.filter(({ method }) => method === "thread/resume").map(({ params }) => params.threadId),
+    ["thread-1", "changed-thread-id"]);
+  assert.ok(f.processes.slice(0, 2).every(({ ended }) => ended));
+  assert.deepEqual(f.bridges.map(({ closeCount }) => closeCount), [1, 1, 0]);
+});
+
+test("a warm bridge lost during prompt preparation resumes fresh with the same prompt", async (t) => {
+  const f = fixture();
+  t.after(() => f.runtime.dispose());
+  await f.run(f.delivery());
+  const entered = deferred(), release = deferred();
+  const prepare = f.kit.turnPrompt;
+  f.kit.turnPrompt = async (...args) => {
+    const prompt = await prepare(...args);
+    entered.resolve();
+    await release.promise;
+    return prompt;
+  };
+  const followUp = f.run(f.delivery());
+  await entered.promise;
+  await f.bridges[0].close();
+  release.resolve();
+  await followUp;
+  assert.equal(f.processes.length, 2);
+  assert.equal(f.prompts.length, 2);
+  assert.equal(f.restores, 0);
+  assert.equal(f.turns.length, 2);
+  assert.equal(f.calls.filter(({ method }) => method === "thread/resume").length, 1);
+  assert.equal(f.bridges[1].closeCount, 0);
+});
+
+test("sync closes an idle bridge and process for a removed agent", async (t) => {
+  const f = fixture();
+  t.after(() => f.runtime.dispose());
+  await f.run(f.delivery());
+  f.runtime.sync([]);
+  await f.processes[0].exited;
+  assert.equal(f.bridges[0].closeCount, 1);
+});
+
+test("older Codex keeps a fresh bridge per turn", async (t) => {
+  const f = fixture({ version: "0.171.0", finalSend: true });
+  t.after(() => f.runtime.dispose());
+  await f.run(f.delivery());
+  await f.run(f.delivery());
+  await Promise.all([...f.runtime.jobs].map(({ done }) => done));
+  assert.equal(f.processes.length, 1);
+  assert.equal(f.bridges.length, 2);
+  assert.ok(f.bridges.every((bridge) => bridge.closeCount === 1));
+  assert.equal(f.calls.filter((call) => call.method === "thread/resume").length, 1);
+  assert.deepEqual(f.replies, []);
+});
+
+test("an older Codex without thread release falls back to a fresh process", async () => {
+  const f = fixture({ version: "0.171.0", fail: "thread/unsubscribe" });
   await f.run(f.delivery());
   await f.run(f.delivery());
   assert.equal(f.processes.length, 2);
@@ -524,9 +735,10 @@ test("idle processes are bounded and expire without clearing saved sessions", as
   t.after(() => f.runtime.dispose());
   for (let index = 0; index < 5; index++) await f.run(f.delivery({ conversation: `channel-${index}` }));
   assert.equal(f.processes.filter((process) => !process.ended).length, 4);
-  assert.ok(f.bridges.every((bridge) => bridge.closeCount === 1));
+  assert.deepEqual(f.bridges.map((bridge) => bridge.closeCount), [0, 0, 0, 0, 1]);
   t.mock.timers.tick(2 * 60_000);
   await Promise.all(f.processes.map((process) => process.exited));
+  assert.ok(f.bridges.every((bridge) => bridge.closeCount === 1));
   assert.equal(f.storage.values.size, 5);
   await f.run(f.delivery({ conversation: "channel-0" }));
   assert.equal(f.processes.length, 6);
@@ -564,8 +776,10 @@ test("retirement closes only that agent's idle process and disposal closes the r
   await f.run(f.delivery({ agent: { key: "other-agent" } }));
   await f.runtime.retire("agent");
   assert.deepEqual(f.processes.map((process) => process.ended), [true, false]);
+  assert.deepEqual(f.bridges.map((bridge) => bridge.closeCount), [1, 0]);
   await f.runtime.dispose();
   assert.deepEqual(f.processes.map((process) => process.ended), [true, true]);
+  assert.deepEqual(f.bridges.map((bridge) => bridge.closeCount), [1, 1]);
 });
 
 test("a pre-upgrade binding resumes and receives current context once", async (t) => {
@@ -598,7 +812,7 @@ test("a saved conversation with history over the frame limit resumes without ret
     assert.equal(f.prompts[0].cursor, "saved-cursor");
     assert.equal(f.runtime.store.read(key).threadId, "thread-1");
     assert.equal(f.replies[0].text, "Result from Codex");
-    assert.equal(f.bridges[0].closeCount, 1);
+    assert.equal(f.bridges[0].closeCount, 0);
   } finally { await f.runtime.dispose(); }
 });
 
@@ -716,7 +930,7 @@ test("each turn receives the model and effort resolved by Codex instead of a con
   assert.ok(turn.input[0].text.endsWith("User request"));
 });
 
-test("only changed Buzz context is sent on resume, including updates and removals", async (t) => {
+test("a loaded thread gets only changed Buzz context, including updates and removals", async (t) => {
   const f = fixture();
   t.after(() => f.runtime.dispose());
   const first = "Original instruction and team memory.";
@@ -743,7 +957,8 @@ test("only changed Buzz context is sent on resume, including updates and removal
   assert.ok(context(4).endsWith("Buzz prompt: "));
   assert.equal(context(4).includes("Updated instructions"), false);
   assert.equal(f.calls.filter((call) => call.method === "thread/start").length, 1);
-  assert.equal(f.calls.filter((call) => call.method === "thread/resume").length, 5);
+  assert.equal(f.calls.filter((call) => call.method === "thread/resume").length, 0);
+  assert.equal(f.bridges.length, 1);
 });
 
 for (const outcome of ["rejected", "stopped before acceptance"]) {
@@ -888,6 +1103,18 @@ test("message picks override agent defaults and fresh agent settings are used on
   }
 });
 
+test("a model-only change reopens the loaded thread with resolved runtime metadata", async (t) => {
+  const f = fixture({ normalized: { model_reasoning_effort: "low" } });
+  t.after(() => f.runtime.dispose());
+  await f.run(f.delivery({ model: "original" }));
+  await f.run(f.delivery({ model: "replacement" }));
+  assert.equal(f.processes.length, 2);
+  assert.equal(f.processes[0].ended, true);
+  assert.equal(f.calls.find(({ method }) => method === "thread/resume").params.model, "replacement");
+  assert.ok(f.turns[1].message.params.input[0].text.includes(
+    JSON.stringify({ model: "replacement", reasoning_effort: "low" })));
+});
+
 test("an unreported effort is represented explicitly rather than guessed", async () => {
   const f = fixture({ resolved: { model: "default-model", reasoningEffort: null } });
   await f.run(f.delivery());
@@ -966,7 +1193,7 @@ for (const message of [undefined, "   "]) {
     await outcome;
     assert.equal(f.replies.length, 0);
     assert.equal(f.storage.values.size, 1);
-    assert.equal(f.bridges[0].closeCount, 1);
+    assert.equal(f.bridges[0].closeCount, 0);
     assert.equal(f.runtime.jobs.size, 0);
   });
 }
@@ -1029,7 +1256,7 @@ test("a published final reply releases the request while Codex completion and it
   await f.started(2);
   await f.turns[1].finish();
   await second;
-  assert.equal(f.calls.filter((call) => call.method === "thread/resume").length, 1);
+  assert.equal(f.calls.filter((call) => call.method === "thread/resume").length, 0);
   assert.equal(f.replies.length, 1, "only the second turn needs a fallback reply");
   assert.equal(f.runtime.jobs.size, 0);
 });
@@ -1109,7 +1336,7 @@ test("same-conversation requests serialize while another conversation can run", 
   await f.started(3);
   await f.turns[1].finish(); await other;
   await f.turns[2].finish(); await second;
-  assert.equal(f.calls.filter((x) => x.method === "thread/resume").length, 1);
+  assert.equal(f.calls.filter((x) => x.method === "thread/resume").length, 0);
 });
 
 test("owner interruption stops the process, finishes the run, and does not post an error", async () => {
@@ -1160,13 +1387,15 @@ test("retiring an agent cancels active and queued work and revokes the bridge", 
   await f.runtime.retire("agent");
   await Promise.all([first, second]);
   assert.equal(f.turns.length, 1);
-  await assert.rejects(f.bridges[0].handler({ method: "tools/list" }), /stopped/);
+  await assert.rejects(f.bridges[0].handler({ method: "tools/list" }), /no active Codex turn/);
 });
 
 test("New session clears a saved binding; a workspace change cannot silently reuse it", async () => {
   const f = fixture();
   await f.run(f.delivery());
   await assert.rejects(f.run(f.delivery({ config: settings({ workspace: "/other" }) })), /workspace changed/);
+  assert.equal(f.processes[0].ended, true);
+  assert.equal(f.bridges[0].closeCount, 1);
   await f.runtime.control({ key: "agent" }, { channelId: "channel" }, "new");
   assert.equal(f.processes[0].ended, true);
   assert.equal(f.runtime.store.read(f.runtime.store.key("agent", "channel")), undefined);
@@ -1192,6 +1421,26 @@ test("bridge loss fails the run instead of silently reporting success", async ()
   assert.match(f.replies[0].text, /The Buzz tool bridge closed/);
   assert.equal(f.replies[0].options.notifyOwner, true);
 });
+
+for (const published of [true, false]) {
+  test(`bridge loss waits for the admitted final send when it ${published ? "publishes" : "fails"}`, async () => {
+    const f = fixture({ complete: false });
+    const result = deferred(), entered = deferred();
+    f.kit.tools = () => async () => { entered.resolve(); return result.promise; };
+    const running = assert.rejects(f.run(f.delivery()), /The Buzz tool bridge closed/);
+    await f.started(1);
+    const call = f.bridges[0].handler({ method: "tools/call",
+      params: { name: "send", arguments: { final: true } } });
+    await entered.promise;
+    await f.bridges[0].close();
+    await f.processes[0].exited;
+    assert.deepEqual(f.replies, []);
+    result.resolve({ result: { isError: !published } });
+    await Promise.all([running, call]);
+    assert.equal(f.replies.length, published ? 0 : 1);
+    assert.equal(f.runtime.idle.size, 0);
+  });
+}
 
 test("a process crash fails the active turn, reports it and closes the bridge", async () => {
   const f = fixture({ complete: false });
