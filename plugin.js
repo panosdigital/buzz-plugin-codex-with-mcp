@@ -90,6 +90,11 @@ export function threadParams(config, cwd, systemPrompt, normalized, bridge) {
   };
 }
 
+async function digestSystem(system) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(system));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 function currentContext(system) {
   const text = "This is the current Buzz context. It replaces earlier Buzz agent instructions, team guidance and core memory, " +
     "including values that are now empty or absent.\n\n" + system;
@@ -824,6 +829,9 @@ export class CodexMcpRuntime {
       const system = await this.kit.systemPrompt(delivery, {
         scope: config.scope, cwd, instructions: config.instructions,
       });
+      const systemDigest = conversation ? await digestSystem(system) : undefined;
+      signal.throwIfAborted();
+      const updateContext = saved && saved.systemDigest !== systemDigest;
       const runConfig = { ...config, model: delivery.model || config.model, effort: delivery.effort || config.effort };
       const params = threadParams(runConfig, cwd, system + (conversation ?
         "\nUse the Buzz MCP send tool with final:true for your final reply. " +
@@ -873,16 +881,23 @@ export class CodexMcpRuntime {
         }
       });
       if (delivery.current && !delivery.current()) { delivery.ignored?.(); return; }
-      const started = await rpc.request("turn/start", turnParams(opened, prompt.text, system));
+      // Codex can persist an update even if the turn is interrupted or loses
+      // its RPC reply. Invalidate the old digest so a retry can restore it.
+      if (updateContext && saved.systemDigest !== undefined)
+        this.store.write(key, { ...saved, systemDigest: undefined });
+      const started = await rpc.request("turn/start", turnParams(opened, prompt.text, updateContext ? system : undefined));
       turnId = started.turn?.id ?? turnId;
       if (!live.completed) live.turnId = turnId;
       accepted = true;
-      if (conversation)
-        this.store.write(key, { threadId, cwd, cursor: prompt.cursor, label: conversation.where, at: Date.now() });
+      const binding = { threadId, cwd, cursor: prompt.cursor, label: conversation?.where, at: Date.now(),
+        systemDigest: updateContext ? undefined : saved?.systemDigest };
+      if (conversation) this.store.write(key, binding);
       this.changed();
       delivery.acknowledged?.();
       await completed;
       signal.throwIfAborted();
+      if (conversation && binding.systemDigest !== systemDigest)
+        this.store.write(key, { ...binding, systemDigest });
       if (!finalSent) {
         if (conversation && finalText.trim()) await this.kit.reply(delivery.agent, conversation, finalText);
         else if (finalSendFailed) throw new Error("Buzz could not deliver the final reply. Try again.");

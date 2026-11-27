@@ -65,7 +65,8 @@ function settingsView(f) {
   };
 }
 
-function fixture({ complete = true, fail, finalSend = false, normalized = {}, resolved = {}, modelPages = [], turnPages = [], itemPages = {}, resumeTurns = [] } = {}) {
+function fixture({ complete = true, fail, interceptTurnStart, finalSend = false, normalized = {}, resolved = {},
+  modelPages = [], turnPages = [], itemPages = {}, resumeTurns = [] } = {}) {
   const storage = new MemoryStorage();
   const calls = [], processes = [], bridges = [], replies = [], prompts = [], turns = [];
   const starts = new Map();
@@ -110,6 +111,7 @@ function fixture({ complete = true, fail, finalSend = false, normalized = {}, re
             calls.push(message);
             if (!message.method || message.id == null) continue;
             if (message.method === fail) { send({ id: message.id, error: { message: "Fixture failure" } }); continue; }
+            if (message.method === "turn/start" && interceptTurnStart?.(message, send)) continue;
             let result = {};
             if (message.method === "account/read") result = { account: { type: "chatgpt" } };
             if (message.method === "config/read") result = { config: normalized };
@@ -486,8 +488,10 @@ test("a complete turn keeps Codex warm and resumes with a fresh Buzz bridge and 
   assert.equal(f.bridges[0].closeCount, 1);
   const saved = [...f.storage.values.values()][0];
   assert.equal(saved.includes("bridge-secret"), false);
-  const { at, ...binding } = JSON.parse(saved);
+  const { at, systemDigest, ...binding } = JSON.parse(saved);
   assert.ok(Number.isFinite(at));
+  assert.match(systemDigest, /^[0-9a-f]{64}$/);
+  assert.equal(saved.includes("Buzz prompt:"), false);
   assert.deepEqual(binding, { version: 1, threadId: "thread-1", cwd: "/home/test/.buzz", cursor: "cursor-1" });
   normalized.mcp_servers.local.enabled = false;
   await f.run(f.delivery());
@@ -564,8 +568,9 @@ test("retirement closes only that agent's idle process and disposal closes the r
   assert.deepEqual(f.processes.map((process) => process.ended), [true, true]);
 });
 
-test("an existing binding resumes under the shared development and public identity without starting a new thread", async () => {
+test("a pre-upgrade binding resumes and receives current context once", async (t) => {
   const f = fixture();
+  t.after(() => f.runtime.dispose());
   const key = "digital.panos.buzz-plugin-codex-with-mcp/session/agent/channel";
   f.storage.setItem(key, JSON.stringify({ version: 1, threadId: "thread-1", cwd: "/home/test/.buzz", cursor: "saved-cursor" }));
   await f.run(f.delivery());
@@ -574,6 +579,10 @@ test("an existing binding resumes under the shared development and public identi
   assert.equal(f.prompts[0].cursor, "saved-cursor");
   assert.equal(f.storage.values.size, 1);
   assert.equal(f.runtime.store.read(key).threadId, "thread-1");
+  assert.ok(Object.hasOwn(f.turns[0].message.params, "additionalContext"));
+  assert.match(f.runtime.store.read(key).systemDigest, /^[0-9a-f]{64}$/);
+  await f.run(f.delivery());
+  assert.equal(Object.hasOwn(f.turns[1].message.params, "additionalContext"), false);
 });
 
 test("a saved conversation with history over the frame limit resumes without returning its turns", async () => {
@@ -609,6 +618,7 @@ test("standalone Attention executes through the registered handler without a sav
   assert.equal(f.calls.find((call) => call.method === "thread/start").params.ephemeral, true);
   assert.match(f.calls.find((call) => call.method === "thread/start").params.developerInstructions, /no default Buzz destination/);
   assert.equal(f.calls.some((call) => call.method === "thread/resume"), false);
+  assert.equal(Object.hasOwn(f.turns[0].message.params, "additionalContext"), false);
   assert.ok(f.turns[0].message.params.input[0].text.includes("Standalone context\nInspect the fixture"));
   assert.equal(f.storage.values.size, 1);
   assert.equal(f.storage.getItem(existing), before);
@@ -706,24 +716,94 @@ test("each turn receives the model and effort resolved by Codex instead of a con
   assert.ok(turn.input[0].text.endsWith("User request"));
 });
 
-test("resumed turns receive complete current developer context, including updates and removals", async () => {
+test("only changed Buzz context is sent on resume, including updates and removals", async (t) => {
   const f = fixture();
-  const first = "Original instruction and team memory. " + "🐝".repeat(2500);
+  t.after(() => f.runtime.dispose());
+  const first = "Original instruction and team memory.";
+  const updated = "Updated instructions without team memory. " + "🐝".repeat(2500);
   await f.run(f.delivery({ config: settings({ instructions: first }) }));
-  await f.run(f.delivery({ config: settings({ instructions: "Updated instructions without team memory." }) }));
-  await f.run(f.delivery({ config: settings({ instructions: "" }) }));
+  await f.run(f.delivery({ config: settings({ instructions: first }) }));
+  await f.run(f.delivery({ config: settings({ instructions: updated }) }));
+  await f.run(f.delivery({ config: settings({ instructions: updated }) }));
+  await f.run(f.delivery());
+  await f.run(f.delivery());
+  const start = f.calls.find((call) => call.method === "thread/start");
+  assert.ok(start.params.developerInstructions.includes(first));
+  assert.deepEqual(f.turns.map(({ message }) => Object.hasOwn(message.params, "additionalContext")),
+    [false, false, true, false, true, false]);
+  assert.ok(Object.keys(f.turns[2].message.params.additionalContext).length > 1);
   const context = (index) => Object.values(f.turns[index].message.params.additionalContext ?? {}).map((entry) => {
     assert.equal(entry.kind, "application");
     assert.ok(Buffer.byteLength(entry.value) <= 4000, "Codex truncates larger context values");
     return entry.value;
   }).join("");
-  assert.ok(context(0).includes(first));
-  assert.ok(context(1).includes("Updated instructions without team memory."));
-  assert.equal(context(1).includes(first), false);
-  assert.ok(context(2).includes("Buzz prompt: "));
-  assert.equal(context(2).includes("Updated instructions"), false);
+  assert.ok(context(2).endsWith("Buzz prompt: " + updated));
+  assert.equal(context(2).includes(first), false);
+  assert.ok(context(4).includes("including values that are now empty or absent"));
+  assert.ok(context(4).endsWith("Buzz prompt: "));
+  assert.equal(context(4).includes("Updated instructions"), false);
   assert.equal(f.calls.filter((call) => call.method === "thread/start").length, 1);
-  assert.equal(f.calls.filter((call) => call.method === "thread/resume").length, 2);
+  assert.equal(f.calls.filter((call) => call.method === "thread/resume").length, 5);
+});
+
+for (const outcome of ["rejected", "stopped before acceptance"]) {
+  test(`a context update ${outcome} is resent on retry`, async (t) => {
+    const attempted = deferred();
+    let intercept = false, stop;
+    const f = fixture({ interceptTurnStart(message, send) {
+      if (!intercept) return false;
+      intercept = false;
+      attempted.resolve(message);
+      if (outcome === "rejected") send({ id: message.id, error: { message: "Fixture rejection" } });
+      return true;
+    } });
+    t.after(() => f.runtime.dispose());
+    const key = f.runtime.store.key("agent", "channel");
+    await f.run(f.delivery());
+    const previous = f.runtime.store.read(key);
+    const config = settings({ instructions: "New instructions" });
+    intercept = true;
+    const running = f.run(f.delivery({ config, interruptible: (callback) => { stop = callback; } }));
+    const settled = outcome === "rejected" ? assert.rejects(running, /Fixture rejection/) : running;
+    const { params } = await attempted.promise;
+    assert.ok(Object.hasOwn(params, "additionalContext"));
+    if (outcome !== "rejected") await stop();
+    await settled;
+    assert.equal(f.runtime.store.read(key).cursor, previous.cursor);
+    assert.equal(f.runtime.store.read(key).systemDigest, undefined);
+
+    await f.run(f.delivery({ config }));
+    assert.deepEqual(f.turns[1].message.params.additionalContext, params.additionalContext);
+    await f.run(f.delivery({ config }));
+    assert.equal(Object.hasOwn(f.turns[2].message.params, "additionalContext"), false);
+  });
+}
+
+test("reverting instructions after an accepted interruption resends the previous context", async (t) => {
+  const f = fixture({ complete: false });
+  t.after(() => f.runtime.dispose());
+  const key = f.runtime.store.key("agent", "channel");
+  const first = f.run(f.delivery());
+  await f.started(1);
+  await f.turns[0].finish();
+  await first;
+  const previousDigest = f.runtime.store.read(key).systemDigest;
+
+  let stop;
+  const updated = f.run(f.delivery({ config: settings({ instructions: "Interrupted update" }),
+    interruptible: (callback) => { stop = callback; } }));
+  await f.started(2);
+  assert.ok(Object.hasOwn(f.turns[1].message.params, "additionalContext"));
+  await stop();
+  await updated;
+  assert.equal(f.runtime.store.read(key).systemDigest, undefined);
+
+  const reverted = f.run(f.delivery());
+  await f.started(3);
+  assert.match(f.turns[2].message.params.additionalContext["buzz.context.0000"].value, /Buzz prompt: $/);
+  await f.turns[2].finish();
+  await reverted;
+  assert.equal(f.runtime.store.read(key).systemDigest, previousDigest);
 });
 
 for (const stage of ["systemPrompt", "turnPrompt"]) {
@@ -1089,8 +1169,10 @@ test("New session clears a saved binding; a workspace change cannot silently reu
   await assert.rejects(f.run(f.delivery({ config: settings({ workspace: "/other" }) })), /workspace changed/);
   await f.runtime.control({ key: "agent" }, { channelId: "channel" }, "new");
   assert.equal(f.processes[0].ended, true);
+  assert.equal(f.runtime.store.read(f.runtime.store.key("agent", "channel")), undefined);
   await f.run(f.delivery({ config: settings({ workspace: "/other" }) }));
   assert.equal(f.calls.filter((x) => x.method === "thread/start").length, 2);
+  assert.equal(Object.hasOwn(f.turns[1].message.params, "additionalContext"), false);
 });
 
 test("unadmitted requests and protected agents cannot launch Codex", async () => {

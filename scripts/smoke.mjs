@@ -14,7 +14,7 @@ const fixturePath = fileURLToPath(new URL("./mcp-fixture.mjs", import.meta.url))
 const disabledMarker = join(temporaryDirectory, "disabled-started");
 const writeMarker = join(temporaryDirectory, "write-executed");
 const startMarker = join(temporaryDirectory, "stdio-started");
-const published = [], modelInputs = [];
+const published = [], modelInputs = [], turnStarts = [];
 let bridgeReads = 0;
 let token = "local-smoke-token";
 let session = "local-smoke-session";
@@ -150,8 +150,18 @@ const nativeSpawn = async (_id, options) => {
   const exited = new Promise((resolveExit, reject) => {
     child.on("error", reject); child.on("exit", resolveExit);
   });
+  let frame = "";
   return {
-    write: (data) => new Promise((resolveWrite, reject) => child.stdin.write(data, (error) => error ? reject(error) : resolveWrite())),
+    write(data) {
+      frame += data;
+      if (data.endsWith("\n")) {
+        const { method, params } = JSON.parse(frame);
+        if (method === "turn/start")
+          turnStarts.push({ threadId: params.threadId, hasContext: Object.hasOwn(params, "additionalContext") });
+        frame = "";
+      }
+      return new Promise((resolveWrite, reject) => child.stdin.write(data, (error) => error ? reject(error) : resolveWrite()));
+    },
     end: async () => { child.stdin.end(); },
     kill: async () => { child.kill("SIGKILL"); },
     exited,
@@ -378,15 +388,51 @@ try {
   await assert.rejects(access(startMarker), "the resumed thread must honor the newly disabled MCP server");
   assert.ok(latestDeveloper(modelInputs[beforeClear]).includes("including values that are now empty or absent"));
   assert.equal(latestDeveloper(modelInputs[beforeClear]).includes("Updated instructions"), false);
+  system = "Standalone instructions fixture.";
   const beforeOnce = modelInputs.length;
   assert.deepEqual(await runtime.runOnce({ delivery: { agent: { key: "fixture" }, config: settings({ workspace: temporaryDirectory }) },
     key: "standalone-smoke", signal: AbortSignal.timeout(20_000), prompt: async () => "Standalone smoke fixture." }), { ok: true });
   assert.ok(JSON.stringify(modelInputs[beforeOnce].input).includes("Standalone context\\nStandalone smoke fixture."));
+  assert.equal(turnStarts.at(-1).hasContext, false, "standalone must use only thread/start for developer instructions");
+  assert.equal(developerText(modelInputs[beforeOnce]).split(system).length - 1, 1);
   assert.equal(values.size, 1, "standalone execution must not create a saved conversation binding");
   assert.equal(runtime.jobs.size, 0);
   assert.equal(nativeSpawns, warmSpawns + 1, "standalone execution must own its process");
   assert.deepEqual(fallbacks, [], "a standalone turn has no implicit publication destination");
-  console.log("PASS: real Codex reads and publishes, blocks an unrelated write, applies per-turn thinking then restores the default, reuses a conversation process with fresh bridges and MCP configuration, resumes oversized history with updated and cleared current developer context, isolates live/saved Activity reads, survives delivery expiry, releases final-reply activity before cleanup, accepts silent completion and executes standalone Attention without a saved binding or fallback destination.");
+
+  const contextAgent = { ...agent, key: "context-smoke" };
+  const firstContext = "Context deduplication initial instructions.";
+  const updatedContext = "Context deduplication updated instructions.";
+  const firstTurnStart = turnStarts.length, contextInputs = [];
+  let spawnsBeforeRestart;
+  for (const instructions of [firstContext, firstContext, updatedContext, updatedContext, ""]) {
+    system = instructions;
+    const modelIndex = modelInputs.length, pending = [];
+    await runtime.run({ agent: contextAgent, config: contextAgent.config,
+      signal: AbortSignal.timeout(20_000), workingUntil: (activity) => { pending.push(activity); } });
+    await Promise.all(pending);
+    contextInputs.push(developerText(modelInputs[modelIndex]));
+    if (contextInputs.length === 3) {
+      spawnsBeforeRestart = nativeSpawns;
+      await runtime.retire(contextAgent.key);
+    }
+    if (contextInputs.length === 4) assert.equal(nativeSpawns, spawnsBeforeRestart + 1);
+  }
+  const contextTurns = turnStarts.slice(firstTurnStart);
+  assert.equal(new Set(contextTurns.map(({ threadId }) => threadId)).size, 1);
+  assert.deepEqual(contextTurns.map(({ hasContext }) => hasContext), [false, false, true, false, true]);
+  const replacement = "replaces earlier Buzz agent instructions";
+  const occurrences = (text, needle) => text.split(needle).length - 1;
+  assert.equal(occurrences(contextInputs[0], firstContext), 1);
+  assert.equal(occurrences(contextInputs[1], firstContext), 1);
+  assert.deepEqual(contextInputs.map((text) => occurrences(text, replacement)), [0, 0, 1, 1, 2]);
+  assert.equal(occurrences(contextInputs[2], updatedContext), 1);
+  assert.equal(occurrences(contextInputs[3], updatedContext), 1, "the replacement must survive resuming in a fresh Codex process");
+  const cleared = contextInputs[4].slice(contextInputs[4].lastIndexOf(replacement));
+  assert.ok(cleared.includes("including values that are now empty or absent"));
+  assert.equal(cleared.includes(updatedContext), false, "the latest replacement must clear the update");
+  console.log("PASS: real Codex reads and publishes, blocks an unrelated write, applies per-turn thinking then restores the default, reuses a conversation process with fresh bridges and MCP configuration, resumes oversized history, isolates live/saved Activity reads, survives delivery expiry, releases final-reply activity before cleanup, and executes standalone Attention without a saved binding or fallback destination.");
+  console.log("PASS: additionalContext omitted, omitted, sent, omitted after process restart, sent to clear. Codex retained the update on the resumed turn and received startup instructions once in both conversational and standalone turns.");
 } catch (error) {
   console.error(error.message);
   // This environment contains only fixture servers, so stderr has no user configuration.
