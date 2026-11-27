@@ -1,7 +1,7 @@
 // Self-contained Buzz 1.x plugin. No runtime imports or build step.
 export const inject = ["react", "agents", "host"];
 export const BRIDGE_NAME = "buzz_codex_mcp";
-export const PLUGIN_VERSION = "0.1.1";
+export const PLUGIN_VERSION = "0.1.2";
 const SYNCED_SETTINGS_SCHEMA = { model: "string", effort: "string", scope: ["thread", "channel"] };
 const STORAGE_PREFIX = "digital.panos.buzz-plugin-codex-with-mcp/session/";
 const DEFAULT_WORKSPACE = "~/.buzz";
