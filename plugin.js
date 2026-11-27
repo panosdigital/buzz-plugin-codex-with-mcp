@@ -8,9 +8,10 @@ const DEFAULT_WORKSPACE = "~/.buzz";
 const MAX_FRAME = 4 * 1024 * 1024;
 const TRANSCRIPT_TURNS = 20;
 const MODEL_CATALOG_TTL_MS = 15_000;
-const IDLE_PROCESS_MS = 2 * 60_000;
+const IDLE_PROCESS_MS = 5 * 60_000;
 const MAX_PROCESS_AGE_MS = 10 * 60_000;
-const MAX_IDLE_PROCESSES = 4;
+// Each warm thread can also retain a Buzz bridge and Codex-managed MCP servers.
+const MAX_IDLE_PROCESSES = 2;
 const MCP_CALL_MATCH_MS = 5000;
 
 class FrameTooLarge extends Error {
@@ -757,8 +758,7 @@ export class CodexMcpRuntime {
     if (!idle) return;
     clearTimeout(idle.timer);
     idle.off();
-    // Keep a closing process in the map so a follow-up waits for its exit
-    // before resuming the same saved thread in a new process.
+    // Keep the slot and conversation reserved until both host handles close.
     idle.closing ??= this.closeEntry(idle).finally(() => this.idle.delete(key));
     return idle.closing;
   }
@@ -773,10 +773,13 @@ export class CodexMcpRuntime {
     return result?.status === "unsubscribed" || result?.status === "notLoaded";
   }
 
-  closeBridge(entry) {
+  async closeBridge(entry) {
     const bridge = entry.bridge;
     entry.bridge = undefined;
-    if (!entry.bridgeClosed) return bridge?.close();
+    if (!bridge || entry.bridgeClosed) return;
+    await bridge.close();
+    // The host acknowledges the close request before releasing the slot.
+    await bridge.closed;
   }
 
   async closeEntry(entry) {
@@ -816,20 +819,35 @@ export class CodexMcpRuntime {
     return idle;
   }
 
-  keepIdle(key, entry) {
+  async keepIdle(key, entry, signal) {
     const { rpc } = entry;
-    const now = Date.now();
-    // Codex can cache its account internally. Cap reuse even in a busy conversation.
-    const expiresAt = Math.min(now + IDLE_PROCESS_MS, rpc.openedAt + MAX_PROCESS_AGE_MS);
-    if (this.disposed || rpc.failure || entry.bridgeClosed || expiresAt <= now || this.idle.size >= MAX_IDLE_PROCESSES)
-      return false;
-    const close = () => { void this.closeIdle(key)?.catch(() => {}); };
-    const timer = setTimeout(close, expiresAt - now);
-    timer.unref?.();
-    const off = rpc.subscribe(({ method }) => { if (method === "connection/closed") close(); });
-    Object.assign(entry, { timer, off, expiresAt });
-    this.idle.set(key, entry);
-    return true;
+    // Account reads can keep returning the old identity after an on-disk login.
+    const expiresAt = Math.min(Date.now() + IDLE_PROCESS_MS, rpc.openedAt + MAX_PROCESS_AGE_MS);
+    let stopWaiting;
+    const stopped = new Promise((resolve) => { stopWaiting = resolve; });
+    signal.addEventListener("abort", stopWaiting, { once: true });
+    try {
+      for (;;) {
+        const remaining = expiresAt - Date.now();
+        if (this.disposed || signal.aborted || rpc.failure || entry.bridgeClosed || remaining <= 0)
+          return false;
+        if (this.idle.size < MAX_IDLE_PROCESSES) {
+          const close = () => { void this.closeIdle(key)?.catch(() => {}); };
+          const timer = setTimeout(close, remaining);
+          timer.unref?.();
+          const off = rpc.subscribe(({ method }) => { if (method === "connection/closed") close(); });
+          Object.assign(entry, { timer, off, expiresAt });
+          this.idle.set(key, entry);
+          return true;
+        }
+        // Use any slot already closing. Otherwise evict the least recently
+        // returned entry. Concurrent completions recheck capacity after teardown.
+        const closing = [...this.idle.values()].find((idle) => idle.closing)?.closing;
+        await Promise.race([closing ?? this.closeIdle(this.idle.keys().next().value), stopped]);
+      }
+    } finally {
+      signal.removeEventListener("abort", stopWaiting);
+    }
   }
 
   async executionConfig(rpc, cwd, config, tools) {
@@ -1182,11 +1200,11 @@ export class CodexMcpRuntime {
           if (stopping) await stopping;
           else if (threadId && !entry.rpc.failure) await cleanTerminals(entry.rpc, threadId);
           if (conversation && succeeded && !signal.aborted && !entry.bridgeClosed) {
-            if (catalog) kept = this.keepIdle(key, entry);
+            if (catalog) kept = await this.keepIdle(key, entry, signal);
             else {
               const released = await this.releaseThread(entry);
               await this.closeBridge(entry);
-              if (released && !signal.aborted) kept = this.keepIdle(key, entry);
+              if (released) kept = await this.keepIdle(key, entry, signal);
             }
           }
         } finally {

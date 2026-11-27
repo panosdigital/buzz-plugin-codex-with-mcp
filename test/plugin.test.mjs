@@ -775,19 +775,37 @@ test("an older Codex without thread release falls back to a fresh process", asyn
   assert.equal(f.calls.find((call) => call.method === "thread/resume").params.threadId, "thread-1");
 });
 
-test("idle processes are bounded and expire without clearing saved sessions", async (t) => {
+test("a full idle pool retains the two most recently used conversations", async (t) => {
+  const f = fixture();
+  t.after(() => f.runtime.dispose());
+  for (const conversation of ["first", "second", "first", "third"])
+    await f.run(f.delivery({ conversation }));
+
+  assert.deepEqual(f.processes.map((process) => process.ended), [false, true, false]);
+  assert.deepEqual(f.bridges.map((bridge) => bridge.closeCount), [0, 1, 0]);
+  assert.equal(f.runtime.idle.size, 2);
+  assert.equal(f.storage.values.size, 3);
+  await f.run(f.delivery({ conversation: "second" }));
+  assert.equal(f.processes.length, 4);
+  assert.equal(f.calls.find((call) => call.method === "thread/resume").params.threadId, "thread-1");
+});
+
+test("an idle process stays warm for five minutes and expiry preserves its saved thread", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
   const f = fixture();
   t.after(() => f.runtime.dispose());
-  for (let index = 0; index < 5; index++) await f.run(f.delivery({ conversation: `channel-${index}` }));
-  assert.equal(f.processes.filter((process) => !process.ended).length, 4);
-  assert.deepEqual(f.bridges.map((bridge) => bridge.closeCount), [0, 0, 0, 0, 1]);
-  t.mock.timers.tick(2 * 60_000);
-  await Promise.all(f.processes.map((process) => process.exited));
-  assert.ok(f.bridges.every((bridge) => bridge.closeCount === 1));
-  assert.equal(f.storage.values.size, 5);
-  await f.run(f.delivery({ conversation: "channel-0" }));
-  assert.equal(f.processes.length, 6);
+  await f.run(f.delivery());
+  t.mock.timers.tick(5 * 60_000 - 1);
+  await f.run(f.delivery());
+  assert.equal(f.processes.length, 1);
+  t.mock.timers.tick(5 * 60_000 - 1);
+  assert.equal(f.processes[0].ended, false);
+  t.mock.timers.tick(1);
+  await f.processes[0].exited;
+  assert.equal(f.bridges[0].closeCount, 1);
+  assert.equal(f.storage.values.size, 1);
+  await f.run(f.delivery());
+  assert.equal(f.processes.length, 2);
   assert.equal(f.calls.find((call) => call.method === "thread/resume").params.threadId, "thread-1");
 });
 
@@ -802,7 +820,121 @@ test("frequent turns still rotate a process after ten minutes", async (t) => {
   }
   await f.run(f.delivery());
   assert.equal(f.processes[0].ended, true);
+  assert.equal(f.bridges[0].closeCount, 1);
   assert.equal(f.processes.length, 2);
+});
+
+function delayIdleClose(f) {
+  const process = f.processes[0], bridge = f.bridges[0];
+  const processClosing = deferred(), bridgeClosing = deferred(), exited = deferred(), closed = deferred();
+  const end = process.end, close = bridge.close;
+  process.end = async () => { processClosing.resolve(); await exited.promise; await end(); };
+  bridge.close = async () => {
+    bridgeClosing.resolve();
+    void closed.promise.then(() => close());
+  };
+  return {
+    processClosing: processClosing.promise,
+    bridgeClosing: bridgeClosing.promise,
+    releaseProcess: exited.resolve,
+    releaseBridge: closed.resolve,
+    release() { exited.resolve(); closed.resolve(); },
+  };
+}
+
+test("concurrent completions wait for both eviction handles and recheck capacity", async (t) => {
+  const f = fixture();
+  for (const conversation of ["first", "second"]) await f.run(f.delivery({ conversation }));
+  const gate = delayIdleClose(f);
+  t.after(async () => { gate.release(); await f.runtime.dispose(); });
+
+  const third = f.run(f.delivery({ conversation: "third" }));
+  await Promise.all([gate.processClosing, gate.bridgeClosing]);
+  const fourth = f.run(f.delivery({ conversation: "fourth" }));
+  await f.started(4);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.runtime.idle.size, 2);
+  assert.equal(f.bridges[1].closeCount, 0, "both completions should wait for the same eviction");
+
+  gate.releaseProcess();
+  await f.processes[0].exited;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.runtime.idle.get(f.runtime.store.key("agent", "first"))?.rpc.process, f.processes[0],
+    "a bridge close acknowledgement alone does not release the slot");
+  assert.equal(f.bridges[1].closeCount, 0);
+
+  gate.releaseBridge();
+  await Promise.all([third, fourth]);
+  assert.equal(f.runtime.idle.size, 2);
+  assert.deepEqual(f.processes.map((process) => process.ended), [true, true, false, false]);
+  assert.deepEqual(f.bridges.map((bridge) => bridge.closeCount), [1, 1, 0, 0]);
+});
+
+test("a follow-up waits for its evicted bridge before resuming the saved thread", async (t) => {
+  const f = fixture();
+  for (const conversation of ["first", "second"]) await f.run(f.delivery({ conversation }));
+  const gate = delayIdleClose(f);
+  t.after(async () => { gate.release(); await f.runtime.dispose(); });
+  const third = f.run(f.delivery({ conversation: "third" }));
+  await gate.bridgeClosing;
+  gate.releaseProcess();
+  const followUp = f.run(f.delivery({ conversation: "first" }));
+  await f.processes[0].exited;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.processes.length, 3);
+  assert.ok(!f.calls.some((call) => call.method === "thread/resume"));
+
+  gate.releaseBridge();
+  await Promise.all([third, followUp]);
+  assert.equal(f.processes.length, 4);
+  assert.equal(f.calls.find((call) => call.method === "thread/resume").params.threadId, "thread-1");
+});
+
+for (const action of ["new", "retire", "dispose"]) {
+  test(`${action} waits for eviction of the affected conversation`, async (t) => {
+    const f = fixture();
+    const evicted = { key: "evicted" };
+    await f.run(f.delivery({ agent: evicted }));
+    await f.run(f.delivery({ conversation: "second" }));
+    const gate = delayIdleClose(f);
+    t.after(async () => { gate.release(); await f.runtime.dispose(); });
+    const third = f.run(f.delivery({ conversation: "third" }));
+    await gate.bridgeClosing;
+    gate.releaseProcess();
+    const cleanup = action === "new" ? f.runtime.control(evicted, { channelId: "channel" }, "new")
+      : action === "retire" ? f.runtime.retire(evicted.key) : f.runtime.dispose();
+    let finished = false;
+    const tracked = cleanup.then(() => { finished = true; });
+    await f.processes[0].exited;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(finished, false);
+    if (action === "dispose") assert.equal(f.processes[2].ended, true, "dispose also closes the waiting process");
+
+    gate.releaseBridge();
+    await Promise.all([third, tracked]);
+    assert.deepEqual(f.bridges.map((bridge) => bridge.closeCount), action === "dispose" ? [1, 1, 1] : [1, 0, 0]);
+    assert.equal(f.runtime.idle.size, action === "dispose" ? 0 : 2);
+    assert.equal(f.storage.values.size, action === "new" ? 2 : 3);
+  });
+}
+
+test("Stop closes a process waiting for an idle slot while eviction continues", async (t) => {
+  const f = fixture();
+  for (const conversation of ["first", "second"]) await f.run(f.delivery({ conversation }));
+  const gate = delayIdleClose(f);
+  t.after(async () => { gate.release(); await f.runtime.dispose(); });
+  const third = f.run(f.delivery({ conversation: "third" }));
+  await gate.bridgeClosing;
+  await f.runtime.control({ key: "agent" }, { channelId: "third" }, "interrupt");
+  await third;
+  assert.equal(f.processes[2].ended, true);
+  assert.equal(f.bridges[2].closeCount, 1);
+  assert.equal(f.runtime.idle.size, 2, "the evicted entry still owns its slot during teardown");
+
+  gate.releaseProcess();
+  gate.releaseBridge();
+  await f.runtime.dispose();
+  assert.equal(f.runtime.idle.size, 0);
 });
 
 test("an idle process exit is recovered by resuming the saved conversation in a fresh process", async (t) => {
