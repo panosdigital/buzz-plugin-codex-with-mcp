@@ -80,7 +80,8 @@ The plugin stores session IDs, workspace, prompt cursor and optional conversatio
 
 - Protected agents, execution targets, voice, Compact and usage reporting are not implemented.
 - Each provider uses separate sessions. When switching types, supported destinations carry over instructions and custom workspace paths. Codex with MCP and the bundled Codex and Claude types share the `~/.buzz` default. Review the new provider's settings.
-- Conversational turns can reuse their Codex process for up to two minutes after completion. The plugin keeps up to four idle processes and starts a fresh one on the next turn once a process is ten minutes old. Each turn gets a fresh Buzz tool connection and reloads the configured MCP servers when Codex resumes the thread. Run utilities that need to outlive a turn under a separate service manager.
+- With Codex 0.172.0 or later, follow-ups can reuse the loaded Codex thread, its external MCP sessions, and the Buzz bridge for up to two minutes after completion. The bridge checks each Buzz tool call against the active thread and turn's App Server event. This also works with threads saved before this update. Earlier Codex versions reopen the thread with a fresh Buzz bridge each turn.
+- The plugin keeps up to four idle processes and rotates them at ten minutes. Changes in account status reported by Codex, effective Codex config, execution access, or model and effort reopen the saved thread in a fresh process. Changing workspace requires New session. Run utilities that need to stay available independently of Codex under a separate service manager.
 - An initial visible MCP tool list may be incomplete while optional servers start. Tool discovery alone does not verify authentication or a successful call.
 - In Buzz 1.0.2, changing away from native Codex can fail during the previous harness's cleanup with `thread not found`. A restart while agent work is idle, followed by retrying the Save before another native turn, resolved an observed case. This is a host-transition recovery, not a plugin session reset.
 - The transcript and settings use host CSS roles with native HTML menus. Full visual parity with bundled controls is not guaranteed.
@@ -97,7 +98,7 @@ node --test
 node scripts/smoke.mjs
 ```
 
-The complete test suite uses Node's built-in runner. The integration check starts real Codex with isolated local MCP fixtures and a local model stub. It makes no external model calls and loads no user-configured MCP programs. It covers reads, publishing, approval restrictions, process reuse, fresh MCP configuration on resume, access changes and live/saved transcript reads.
+The complete test suite uses Node's built-in runner. The integration check starts Codex with local MCP fixtures and a local model stub. It covers reads, publishing, approval restrictions, warm stdio and HTTP MCP reuse, MCP config changes, context updates, execution access, and live and saved transcript reads.
 
 ## License and disclaimer
 
