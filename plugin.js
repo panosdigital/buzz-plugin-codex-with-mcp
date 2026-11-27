@@ -35,14 +35,28 @@ function supportsTurnMetadata(userAgent) {
   return !!version && (Number(version[1]) > 0 || Number(version[2]) >= 172);
 }
 
+function isFinalBuzzSend(message) {
+  const call = message?.params;
+  return message?.method === "tools/call" && ["send", "reply_in_subthread"].includes(call?.name) &&
+    call.arguments?.final === true;
+}
+
+async function readBuzzCatalog(tools) {
+  try {
+    const response = await tools({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    if (!response?.error && Array.isArray(response?.result?.tools)) return response.result;
+  } catch { /* A missing catalog makes the thread ineligible for loaded reuse. */ }
+}
+
 class BuzzTurnTools {
-  constructor(tools, signal, verify) {
+  constructor(tools, signal, stopSignal, verify) {
     this.tools = tools;
     this.signal = signal;
+    this.stopSignal = stopSignal;
     this.verify = verify;
     this.calls = new Map();
     this.waiters = new Set();
-    this.inFlight = new Set();
+    this.inFlight = new Map();
   }
 
   check() {
@@ -70,15 +84,16 @@ class BuzzTurnTools {
     this.calls.clear();
   }
 
-  async drain() {
-    if (!this.inFlight.size || this.signal.reason?.name === "AbortError") return;
+  async drain({ finalOnly = false } = {}) {
+    const pending = [...this.inFlight].filter(([, final]) => !finalOnly || final).map(([call]) => call);
+    if (!pending.length || this.stopSignal.aborted) return;
     let stopWaiting;
     const stopped = new Promise((resolve) => {
-      stopWaiting = () => { if (this.signal.reason?.name === "AbortError") resolve(); };
-      this.signal.addEventListener("abort", stopWaiting, { once: true });
+      stopWaiting = resolve;
+      this.stopSignal.addEventListener("abort", stopWaiting, { once: true });
     });
-    try { await Promise.race([Promise.allSettled(this.inFlight), stopped]); }
-    finally { this.signal.removeEventListener("abort", stopWaiting); }
+    try { await Promise.race([Promise.allSettled(pending), stopped]); }
+    finally { this.stopSignal.removeEventListener("abort", stopWaiting); }
   }
 
   async handle(message) {
@@ -88,7 +103,7 @@ class BuzzTurnTools {
     if (this.verify) await this.authorize(message.params);
     this.check();
     const pending = this.tools(message);
-    this.inFlight.add(pending);
+    this.inFlight.set(pending, isFinalBuzzSend(message));
     try { return await pending; }
     finally { this.inFlight.delete(pending); }
   }
@@ -772,8 +787,9 @@ export class CodexMcpRuntime {
   }
 
   async openBridge(entry) {
-    const bridge = await this.host.serveMcp((message) => {
-      if (!entry.tools || entry.bridgeClosed)
+    let bridge;
+    bridge = await this.host.serveMcp((message) => {
+      if (!bridge || entry.bridge !== bridge || !entry.tools || entry.bridgeClosed)
         throw new Error("This Buzz tool bridge has no active Codex turn.");
       return entry.tools.handle(message);
     }, { sharedSession: true });
@@ -816,14 +832,17 @@ export class CodexMcpRuntime {
     return true;
   }
 
-  async executionConfig(rpc, cwd, config) {
+  async executionConfig(rpc, cwd, config, tools) {
     const account = await rpc.request("account/read", { refreshToken: false });
     const { config: normalized } = await rpc.request("config/read", { cwd });
-    // Compare effective settings, including inherited sandbox options and
-    // external MCP credentials/tool restrictions. Keep the comparison in memory.
+    const catalog = tools && rpc.supportsTurnMetadata ? await readBuzzCatalog(tools) : undefined;
+    // Include the local Buzz catalog. Codex can keep its earlier list on an
+    // unchanged loaded thread, even if Buzz registered new tools.
+    const sortedCatalog = catalog && { ...catalog, tools: [...catalog.tools]
+      .sort((left, right) => String(left?.name).localeCompare(String(right?.name))) };
     const signature = stableJson({ account, normalized, model: config.model || normalized.model,
-      effort: config.effort || normalized.model_reasoning_effort });
-    return { account, normalized, signature };
+      effort: config.effort || normalized.model_reasoning_effort, catalog: sortedCatalog });
+    return { account, normalized, signature, catalog };
   }
   async transcript(saved, signal) {
     const result = await readTranscript(this.host, saved, signal);
@@ -862,7 +881,7 @@ export class CodexMcpRuntime {
     const running = previous.catch(() => {}).then(() => {
       signal.throwIfAborted();
       if (delivery.current && !delivery.current()) { delivery.ignored?.(); return; }
-      return this.turn(delivery, conversation, config, key, signal, controller, answered);
+      return this.turn(delivery, conversation, config, key, signal, answered);
     });
     lane.tail = running;
     delivery.interruptible?.(async () => {
@@ -910,7 +929,7 @@ export class CodexMcpRuntime {
       // Standalone turns retain the host's execution signal, including its
       // deadline, and remain tracked through completion even after a final send.
       job.done = this.turn(delivery, undefined, config, undefined,
-        AbortSignal.any([signal, controller.signal]), controller, () => {}, prompt).finally(() => {
+        AbortSignal.any([signal, controller.signal]), () => {}, prompt).finally(() => {
         this.jobs.delete(job);
         this.changed();
       });
@@ -922,8 +941,10 @@ export class CodexMcpRuntime {
     }
   }
 
-  async turn(delivery, conversation, config, key, signal, controller, answered, standalonePrompt) {
-    let entry, gate, prompt, threadId, turnId, stopping;
+  async turn(delivery, conversation, config, key, stopSignal, answered, standalonePrompt) {
+    const transport = new AbortController();
+    const signal = AbortSignal.any([stopSignal, transport.signal]);
+    let entry, gate, catalog, prompt, threadId, turnId, stopping;
     let accepted = false, finalSent = false, finalSendFailed = false;
     let succeeded = false;
     let unsubscribe = () => {};
@@ -939,9 +960,10 @@ export class CodexMcpRuntime {
       const rpc = entry?.rpc;
       stopping ??= (async () => {
         try {
-          if (threadId && turnId)
-            await rpc.request("turn/interrupt", { threadId, turnId }, 5000).catch(() => {});
-          if (threadId) await cleanTerminals(rpc, threadId);
+          if (threadId && !rpc.failure) {
+            if (turnId) await rpc.request("turn/interrupt", { threadId, turnId }, 5000).catch(() => {});
+            if (!rpc.failure) await cleanTerminals(rpc, threadId);
+          }
         } finally { await rpc?.close(); }
       })();
       // Awaited again during final cleanup; observe an early rejection too.
@@ -958,6 +980,10 @@ export class CodexMcpRuntime {
         throw new Error("The workspace changed. Use New session before running in another workspace.");
       }
       const runConfig = { ...config, model: delivery.model || config.model, effort: delivery.effort || config.effort };
+      const tools = this.kit.tools(delivery.agent, conversation, {
+        read: (path) => { signal.throwIfAborted(); return this.host.readFile(path, { cwd }); },
+      });
+      const readExecution = () => this.executionConfig(entry.rpc, cwd, runConfig, conversation ? tools : undefined);
       const discard = async () => {
         const previous = entry;
         entry = undefined;
@@ -971,7 +997,7 @@ export class CodexMcpRuntime {
         signal.throwIfAborted();
         await entry.rpc.open();
         signal.throwIfAborted();
-        return this.executionConfig(entry.rpc, cwd, runConfig);
+        return readExecution();
       };
       if (conversation) entry = await this.takeIdle(key, cwd, config.sandbox, saved?.threadId);
       signal.throwIfAborted();
@@ -979,7 +1005,7 @@ export class CodexMcpRuntime {
       if (entry) {
         // Failure or a changed configuration is recoverable until a turn is
         // sent. Close the old process before resuming its saved thread.
-        execution = await this.executionConfig(entry.rpc, cwd, runConfig).catch(() => undefined);
+        execution = await readExecution().catch(() => undefined);
         signal.throwIfAborted();
         if (!execution || entry.rpc.failure || entry.bridgeClosed || entry.signature !== execution.signature) {
           await discard();
@@ -987,13 +1013,10 @@ export class CodexMcpRuntime {
       }
       if (!entry) execution = await openFresh();
       signal.throwIfAborted();
-      const tools = this.kit.tools(delivery.agent, conversation, {
-        read: (path) => { signal.throwIfAborted(); return this.host.readFile(path, { cwd }); },
-      });
       const invoke = async (message) => {
-        const call = message?.params;
-        const final = message?.method === "tools/call" && ["send", "reply_in_subthread"].includes(call?.name) &&
-          call.arguments?.final === true;
+        if (catalog && message?.method === "tools/list" && message.id != null)
+          return { jsonrpc: "2.0", id: message.id, result: catalog };
+        const final = isFinalBuzzSend(message);
         const result = await tools(message).catch((error) => {
           if (final) finalSendFailed = true;
           throw error;
@@ -1006,7 +1029,7 @@ export class CodexMcpRuntime {
         }
         return result;
       };
-      const bridgeLost = () => controller.abort(new Error("The Buzz tool bridge closed."));
+      const bridgeLost = () => transport.abort(new Error("The Buzz tool bridge closed."));
       const system = await this.kit.systemPrompt(delivery, {
         scope: config.scope, cwd, instructions: config.instructions,
       });
@@ -1025,14 +1048,15 @@ export class CodexMcpRuntime {
         if (text === undefined || (delivery.current && !delivery.current())) return;
         prompt = { text: this.kit.standalonePrompt(delivery.agent, text) };
       }
-      const load = async ({ account, normalized, signature }) => {
+      const load = async ({ account, normalized, signature, catalog: toolsList }) => {
         if (!account.account && account.requiresOpenaiAuth !== false)
           throw new Error("Sign into your local Codex CLI, then try this agent again.");
         if (!entry.bridge) await this.openBridge(entry);
         signal.throwIfAborted();
         const { rpc, bridge } = entry;
+        catalog = toolsList;
         entry.signature = signature;
-        gate = new BuzzTurnTools(invoke, signal, !!conversation && rpc.supportsTurnMetadata);
+        gate = new BuzzTurnTools(invoke, signal, stopSignal, !!conversation && rpc.supportsTurnMetadata);
         entry.tools = gate;
         if (!entry.opened) {
           entry.onBridgeClosed = bridgeLost;
@@ -1135,9 +1159,11 @@ export class CodexMcpRuntime {
     } catch (problem) {
       finishTools();
       const error = asError(signal.aborted ? signal.reason : problem);
-      if (conversation && (!signal.aborted || signal.reason?.name !== "AbortError")) {
-        await gate?.drain();
-        if (!finalSent) {
+      if (conversation && !stopSignal.aborted) {
+        // Buzz can still finish an admitted final send after the transport
+        // exits. Reads cannot change whether a retry reply is needed.
+        await gate?.drain({ finalOnly: true });
+        if (!finalSent && !stopSignal.aborted) {
           // Do not add process stderr, MCP configuration or authentication material.
           await this.kit.reply(delivery.agent, conversation,
             `Codex with MCP could not finish: ${error.message}`, { notifyOwner: true });
@@ -1156,7 +1182,7 @@ export class CodexMcpRuntime {
           if (stopping) await stopping;
           else if (threadId && !entry.rpc.failure) await cleanTerminals(entry.rpc, threadId);
           if (conversation && succeeded && !signal.aborted && !entry.bridgeClosed) {
-            if (entry.rpc.supportsTurnMetadata) kept = this.keepIdle(key, entry);
+            if (catalog) kept = this.keepIdle(key, entry);
             else {
               const released = await this.releaseThread(entry);
               await this.closeBridge(entry);
@@ -1164,8 +1190,7 @@ export class CodexMcpRuntime {
             }
           }
         } finally {
-          try { if (!kept && entry) await this.closeEntry(entry); }
-          finally { if (conversation) await gate?.drain(); }
+          if (!kept && entry) await this.closeEntry(entry);
         }
       } catch (problem) {
         const error = asError(problem);
