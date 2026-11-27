@@ -65,6 +65,11 @@ function settingsView(f) {
   };
 }
 
+function withToolCatalog(invoke, catalog = []) {
+  return async (message) => message.method === "tools/list"
+    ? { jsonrpc: "2.0", id: message.id, result: { tools: catalog } } : invoke(message);
+}
+
 function fixture({ complete = true, fail, interceptTurnStart, finalSend = false, normalized = {}, resolved = {},
   modelPages = [], turnPages = [], itemPages = {}, resumeTurns = [],
   account = { account: { type: "chatgpt" } }, version = "0.172.0" } = {}) {
@@ -192,7 +197,7 @@ function fixture({ complete = true, fail, interceptTurnStart, finalSend = false,
       prompts.push(options);
       return { text: "User request", cursor: `cursor-${prompts.length}`, restore() { restores++; } };
     },
-    tools: () => async () => ({ jsonrpc: "2.0", id: 90, result: { content: [], isError: false } }),
+    tools: () => withToolCatalog(async () => ({ jsonrpc: "2.0", id: 90, result: { content: [], isError: false } })),
     reply: async (_agent, _conversation, text, options) => { replies.push({ text, options }); },
   };
   let snapshot = { status: "ready", running: [{ key: "agent" }] };
@@ -541,10 +546,10 @@ test("warm Buzz calls require a matching current-turn Codex item and execute at 
   const f = fixture({ complete: false });
   t.after(() => f.runtime.dispose());
   const received = [];
-  f.kit.tools = (agent) => async (message) => {
+  f.kit.tools = (agent) => withToolCatalog(async (message) => {
     received.push([agent.name, message.params.arguments]);
     return { result: { content: [] } };
-  };
+  });
   const first = f.run(f.delivery());
   await f.started(1);
   const bridge = f.bridges[0];
@@ -587,7 +592,7 @@ test("Stop revokes a warm bridge while an admitted tool settles", async (t) => {
   await f.turns[0].finish();
   await first;
   const inFlight = deferred(), entered = deferred();
-  f.kit.tools = () => async () => { entered.resolve(); return inFlight.promise; };
+  f.kit.tools = () => withToolCatalog(async () => { entered.resolve(); return inFlight.promise; });
   const second = f.run(f.delivery());
   await f.started(2);
   const bridge = f.bridges[0];
@@ -716,6 +721,47 @@ test("older Codex keeps a fresh bridge per turn", async (t) => {
   assert.ok(f.bridges.every((bridge) => bridge.closeCount === 1));
   assert.equal(f.calls.filter((call) => call.method === "thread/resume").length, 1);
   assert.deepEqual(f.replies, []);
+});
+
+test("a retired bridge stays revoked when older Codex reuses its process", async (t) => {
+  const f = fixture({ complete: false, version: "0.171.0" });
+  t.after(() => f.runtime.dispose());
+  const handled = [];
+  f.kit.tools = (agent) => withToolCatalog(async (message) => { handled.push([agent.name, message.method]); });
+  const first = f.run(f.delivery());
+  await f.started(1);
+  await f.turns[0].finish();
+  await first;
+  const second = f.run(f.delivery({ agent: { key: "agent", name: "Second delivery" } }));
+  await f.started(2);
+  assert.equal(f.processes.length, 1);
+  await assert.rejects(f.bridges[0].rawHandler({ method: "ping", id: 1 }), /no active Codex turn/);
+  await f.bridges[1].rawHandler({ method: "ping", id: 2 });
+  assert.deepEqual(handled, [["Second delivery", "ping"]]);
+  await f.turns[1].finish();
+  await second;
+});
+
+test("Buzz tool additions, schema changes and removals invalidate the loaded thread", async (t) => {
+  const f = fixture();
+  t.after(() => f.runtime.dispose());
+  const existing = { name: "read", inputSchema: { type: "object" } };
+  const added = { name: "read_fixture", inputSchema: { type: "object" } };
+  let catalog = [existing];
+  f.kit.tools = () => withToolCatalog(async () => {}, catalog);
+  await f.run(f.delivery());
+  for (const next of [[existing, added], [existing, { ...added, inputSchema: { type: "object", required: ["path"] } }], [existing]]) {
+    catalog = next;
+    await f.run(f.delivery());
+    assert.equal(f.processes.at(-2).ended, true);
+    assert.equal(f.bridges.at(-2).closeCount, 1);
+    const before = f.processes.length;
+    catalog = [...next].reverse();
+    await f.run(f.delivery());
+    assert.equal(f.processes.length, before);
+  }
+  assert.equal(f.processes.length, 4);
+  assert.equal(f.calls.filter(({ method }) => method === "thread/resume").length, 3);
 });
 
 test("an older Codex without thread release falls back to a fresh process", async () => {
@@ -1056,7 +1102,7 @@ for (const phase of ["commentary", "final_answer"]) {
 test("later commentary does not replace a final answer or hide a failed final send", async () => {
   for (const failedSend of [false, true]) {
     const f = fixture({ complete: false });
-    if (failedSend) f.kit.tools = () => async () => ({ result: { isError: true, content: [] } });
+    if (failedSend) f.kit.tools = () => withToolCatalog(async () => ({ result: { isError: true, content: [] } }));
     const running = f.run(f.delivery());
     const result = failedSend ? assert.rejects(running, /could not deliver/) : running;
     await f.started(1);
@@ -1213,7 +1259,10 @@ test("a successful non-final send followed by silence does not create a false fa
 for (const throwing of [false, true]) {
   test(`a ${throwing ? "throwing" : "rejected"} final send followed by silence still reports delivery failure`, async () => {
     const f = fixture({ complete: false });
-    f.kit.tools = () => async () => { if (throwing) throw new Error("Delivery refused"); return { result: { isError: true } }; };
+    f.kit.tools = () => withToolCatalog(async () => {
+      if (throwing) throw new Error("Delivery refused");
+      return { result: { isError: true } };
+    });
     const running = f.run(f.delivery());
     const outcome = assert.rejects(running, /Buzz could not deliver the final reply/);
     await f.started(1);
@@ -1263,14 +1312,14 @@ test("a published final reply releases the request while Codex completion and it
 
 test("failed Buzz sends do not suppress the fallback", async () => {
   const f = fixture({ finalSend: true });
-  f.kit.tools = () => async () => ({ result: { isError: true } });
+  f.kit.tools = () => withToolCatalog(async () => ({ result: { isError: true } }));
   await f.run(f.delivery());
   assert.equal(f.replies.length, 1);
 });
 
 test("a failed final send keeps activity pending until Codex finishes and fallback publishes", async () => {
   const f = fixture({ complete: false });
-  f.kit.tools = () => async () => ({ result: { isError: true } });
+  f.kit.tools = () => withToolCatalog(async () => ({ result: { isError: true } }));
   let finished = false;
   const running = f.run(f.delivery({ workingUntil: (activity) => { void activity.then(() => { finished = true; }); } }));
   await f.started(1);
@@ -1422,11 +1471,55 @@ test("bridge loss fails the run instead of silently reporting success", async ()
   assert.equal(f.replies[0].options.notifyOwner, true);
 });
 
+test("bridge loss releases the conversation even with an admitted read outstanding", { timeout: 2000 }, async () => {
+  const f = fixture({ complete: false });
+  const result = deferred(), entered = deferred();
+  f.kit.tools = () => withToolCatalog(async () => { entered.resolve(); return result.promise; });
+  const running = assert.rejects(f.run(f.delivery()), /The Buzz tool bridge closed/);
+  await f.started(1);
+  const call = f.bridges[0].handler({ method: "tools/call", params: { name: "read", arguments: {} } });
+  await entered.promise;
+  try {
+    await f.bridges[0].close();
+    await running;
+    await f.runtime.control({ key: "agent" }, { channelId: "channel" }, "interrupt");
+    assert.equal(f.processes[0].ended, true);
+    assert.equal(f.runtime.jobs.size, 0);
+  } finally { result.resolve({ result: { content: [] } }); }
+  await call;
+});
+
+for (const action of ["Stop", "host Stop", "retire", "dispose"]) {
+  test(`${action} releases a failed turn while Buzz is still publishing its final send`, { timeout: 2000 }, async () => {
+    const f = fixture({ complete: false });
+    const result = deferred(), entered = deferred();
+    f.kit.tools = () => withToolCatalog(async () => { entered.resolve(); return result.promise; });
+    let stop;
+    const running = f.run(f.delivery({ interruptible: (callback) => { stop = callback; } }));
+    await f.started(1);
+    const call = f.bridges[0].handler({ method: "tools/call", params: { name: "send", arguments: { final: true } } });
+    await entered.promise;
+    try {
+      await f.bridges[0].close();
+      await f.processes[0].exited;
+      if (action === "Stop") await f.runtime.control({ key: "agent" }, { channelId: "channel" }, "interrupt");
+      if (action === "host Stop") await stop();
+      if (action === "retire") await f.runtime.retire("agent");
+      if (action === "dispose") await f.runtime.dispose();
+      await running;
+      assert.equal(f.runtime.jobs.size, 0);
+      assert.deepEqual(f.replies, []);
+    } finally { result.resolve({ result: { content: [] } }); }
+    await call;
+    assert.deepEqual(f.replies, []);
+  });
+}
+
 for (const published of [true, false]) {
   test(`bridge loss waits for the admitted final send when it ${published ? "publishes" : "fails"}`, async () => {
     const f = fixture({ complete: false });
     const result = deferred(), entered = deferred();
-    f.kit.tools = () => async () => { entered.resolve(); return result.promise; };
+    f.kit.tools = () => withToolCatalog(async () => { entered.resolve(); return result.promise; });
     const running = assert.rejects(f.run(f.delivery()), /The Buzz tool bridge closed/);
     await f.started(1);
     const call = f.bridges[0].handler({ method: "tools/call",

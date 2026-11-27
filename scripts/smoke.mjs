@@ -22,6 +22,7 @@ let modelReady, releaseModel;
 const waitingModel = new Promise((resolve) => { modelReady = resolve; });
 const modelGate = new Promise((resolve) => { releaseModel = resolve; });
 let runtimeHandler, runtimeRequests = 0, followUpReady, releaseFollowUp, silentRuntime = false;
+let addedBuzzTool = false;
 let scriptedCalls = [];
 let httpInitializations = 0;
 const httpSessionsUsed = [];
@@ -43,6 +44,12 @@ function buzzAnswer(message) {
     name: "send", description: "Record a local test message; no real publication.",
     inputSchema: { type: "object", properties: { text: { type: "string" }, final: { type: "boolean" } }, required: ["text"] },
   });
+  if (addedBuzzTool && message.method === "tools/list") result.result.tools.push({
+    name: "read_fixture", description: "Read a local fixture from the updated Buzz catalog.",
+    inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true },
+  });
+  if (addedBuzzTool && message.method === "tools/call" && message.params?.name === "read_fixture")
+    return { jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "Added Buzz tool returned a result." }] } };
   if (message.method === "tools/call" && message.params?.name === "send") {
     published.push(message.params.arguments.text);
     return { jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "Fixture message recorded." }] } };
@@ -507,6 +514,23 @@ try {
   const cleared = contextInputs[4].slice(contextInputs[4].lastIndexOf(replacement));
   assert.ok(cleared.includes("including values that are now empty or absent"));
   assert.equal(cleared.includes(updatedContext), false, "the latest replacement must clear the update");
+
+  const beforeCatalogChange = nativeSpawns;
+  const catalogThreadId = contextTurns.at(-1).threadId;
+  addedBuzzTool = true;
+  for (let index = 0; index < 2; index++) {
+    const modelIndex = modelInputs.length, pending = [];
+    scriptedCalls = [{ namespace: `mcp__${BRIDGE_NAME}`, name: "read_fixture", arguments: "{}" }];
+    await runtime.run({ agent: contextAgent, config: contextAgent.config,
+      signal: AbortSignal.timeout(20_000), workingUntil: (activity) => { pending.push(activity); } });
+    await Promise.all(pending);
+    assert.equal(nativeSpawns, beforeCatalogChange + 1, "only the catalog change should reopen the thread");
+    assert.equal(turnStarts.at(-1).threadId, catalogThreadId);
+    const output = modelInputs.slice(modelIndex).at(-1).input.filter((item) => item.type === "function_call_output");
+    assert.ok(JSON.stringify(output).includes("Added Buzz tool returned a result."),
+      "the new Buzz tool must work both immediately after refresh and on a warm follow-up");
+  }
+  console.log("PASS: adding a Buzz tool refreshed the saved thread's catalog once, and the tool worked on the next warm turn.");
   console.log("PASS: a disk MCP toggle reopens the saved thread and disables the server. Loaded model/effort overrides stick, and the plugin reopens on effort changes to restore the resolved default.");
   console.log("PASS: warm context dedup, update, and clear, persistence across restart, turn-gated Buzz publication, approval policy, live/saved Activity reads, delivery handoff, and standalone execution.");
 } catch (error) {
