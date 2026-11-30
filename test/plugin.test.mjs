@@ -1897,7 +1897,10 @@ Request: "Show the result"
       { item: { id: "thought", type: "reasoning", summary: ["Summary"], content: ["Raw reasoning"] } },
       { item: { id: "command", type: "commandExecution", command: "/bin/zsh -lc 'pwd'", durationMs: 70 },
         startedAtMs: 5100, completedAtMs: 5180 },
-      { item: { id: "edit", type: "fileChange", changes: [{ path: "/workspace/file", diff: "+result" }] } },
+      { item: { id: "edit", type: "fileChange", changes: [
+        { path: "/workspace/file", diff: "+first" },
+        { path: "/workspace/another file", diff: "-old\n+second" },
+      ] } },
       buzzCall("posted", "reply_in_subthread"),
       buzzCall("failed", "send", { error: { message: "Failed to post" } }),
       buzzCall("external", "send", { server: "external" }),
@@ -1947,8 +1950,8 @@ Request: "Show the result"
   assert.equal(command.kind, "execute");
   assert.equal(command.at, 5100);
   assert.equal(command.completedAt, 5180);
-  assert.deepEqual(edit.paths, ["/workspace/file"]);
-  assert.equal(edit.output, "+result");
+  assert.deepEqual(edit.paths, ["/workspace/file", "/workspace/another file"]);
+  assert.equal(edit.output, "/workspace/file\n+first\n\n/workspace/another file\n-old\n+second");
   assert.deepEqual(posted, { id: "posted", at: 0, type: "message", text: "Published", posted: true, messageId: sent });
   assert.equal(failed.type, "tool");
   assert.equal(failed.status, "failed");
@@ -1973,7 +1976,12 @@ Request: "Show the result"
 });
 
 test("Activity refreshes the host transcript during work by reading only the held tail and newer turns", async (t) => {
-  const page = { data: [{ id: "turn-1", status: "interrupted" }, { id: "older", status: "completed" }] };
+  const past = [
+    { id: "with-end", status: "interrupted", completedAt: 6, durationMs: 250 },
+    { id: "with-start", status: "interrupted", startedAt: 3, durationMs: 1500 },
+    { id: "untimed", status: "interrupted", startedAt: 1 },
+  ];
+  const page = { data: [{ id: "turn-1", status: "interrupted" }, ...past] };
   let completed = false;
   const f = fixture({ complete: false, turnPages: [page], itemPages: {
     "turn-1": () => ({ data: [{ item: { id: "command", type: "commandExecution",
@@ -1991,20 +1999,28 @@ test("Activity refreshes the host transcript during work by reading only the hel
     .find(({ type }) => type === "host-transcript").props;
   const signal = new AbortController().signal;
   const live = panel(), { turns } = await live.read(signal);
+  const [untimed, withStart, withEnd, current] = turns;
   assert.equal(live.working, true);
-  assert.equal(turns[1].outcome, undefined, "the persisted interruption is overlaid while the turn is owned");
-  assert.equal(turns[1].items[0].status, "in_progress");
-  assert.equal(turns[1].items[0].completedAt, undefined);
+  assert.equal(untimed.outcome, "stopped");
+  assert.equal(untimed.endedAt, undefined);
+  assert.equal(withStart.outcome, "stopped");
+  assert.equal(withStart.endedAt, 4500);
+  assert.equal(withEnd.outcome, "stopped");
+  assert.equal(withEnd.startedAt, 5750);
+  assert.equal(withEnd.endedAt, 6000);
+  assert.equal(current.outcome, undefined, "the persisted interruption is overlaid while the turn is owned");
+  assert.equal(current.items[0].status, "in_progress");
+  assert.equal(current.items[0].completedAt, undefined);
   assert.equal(await live.readLatest(signal, []), undefined);
   let callIndex = f.calls.length;
   const same = await live.readLatest(signal, turns);
-  assert.equal(same[0], turns[1]);
+  assert.equal(same[0], current);
   assert.deepEqual(f.calls.slice(callIndex).filter(({ method }) => method === "thread/items/list")
     .map(({ params }) => params.turnId), ["turn-1"]);
   const before = JSON.stringify(turns);
   completed = true;
   const changed = await live.readLatest(signal, turns);
-  assert.equal(changed[0].turnId, turns[1].turnId);
+  assert.equal(changed[0].turnId, current.turnId);
   assert.equal(changed[0].items[0].output, "/workspace");
   assert.equal(changed[0].items[0].completedAt, 150);
   assert.equal(JSON.stringify(turns), before);
@@ -2012,14 +2028,14 @@ test("Activity refreshes the host transcript during work by reading only the hel
   await f.turns[0].finish();
   await activity;
   assert.equal(panel().working, false);
-  page.data = [{ id: "newer", status: "completed" }, { id: "turn-1", status: "completed" }, page.data[1]];
+  page.data = [{ id: "newer", status: "completed" }, { id: "turn-1", status: "completed" }, ...past];
   callIndex = f.calls.length;
   const appended = await panel().readLatest(signal, turns);
   assert.deepEqual(appended.map(({ turnId }) => turnId), ["turn-1", "newer"]);
   assert.equal(appended[0].outcome, "ended");
   assert.deepEqual(f.calls.slice(callIndex).filter(({ method }) => method === "thread/items/list")
     .map(({ params }) => params.turnId), ["newer", "turn-1"]);
-  const full = [...Array.from({ length: 19 }, (_, index) => ({ turnId: `older-${index}` })), turns[1]];
+  const full = [...Array.from({ length: 19 }, (_, index) => ({ turnId: `older-${index}` })), current];
   assert.equal(await panel().readLatest(signal, full), undefined, "a new turn at the cap requires a full refresh");
   page.data = [{ id: "replaced", status: "completed" }];
   callIndex = f.calls.length;
