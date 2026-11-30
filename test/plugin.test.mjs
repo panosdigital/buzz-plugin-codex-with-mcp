@@ -19,7 +19,7 @@ class MemoryStorage {
 }
 
 // Exercise the registered view contract without adding a browser dependency.
-function settingsView(f) {
+function settingsView(f, Transcript) {
   let registered, cursor = 0;
   const state = [], effects = [], cleanups = [];
   const react = {
@@ -27,6 +27,7 @@ function settingsView(f) {
     useId: () => "settings-view",
     useEffect: (effect) => { effects.push(effect); },
     useSyncExternalStore: (_subscribe, snapshot) => snapshot(),
+    useRef: (initial) => state[cursor++] ??= { current: initial },
     useState: (initial) => {
       const index = cursor++;
       if (!(index in state)) state[index] = typeof initial === "function" ? initial() : initial;
@@ -36,7 +37,8 @@ function settingsView(f) {
   const before = globalThis.localStorage;
   globalThis.localStorage = f.storage;
   try {
-    apply({ react, host: f.host, agents: { ...f.agents, register: (value) => { registered = value; } },
+    apply({ react, host: f.host, agents: { ...f.agents, ...(Transcript && { ui: { Transcript } }),
+      register: (value) => { registered = value; } },
       effect: (effect) => { cleanups.push(effect()); } });
   } finally {
     if (before === undefined) delete globalThis.localStorage;
@@ -53,6 +55,10 @@ function settingsView(f) {
     render(props, create = false) {
       cursor = 0; effects.length = 0;
       return expand(react.createElement(create ? registered.Create : this.tab.component, props));
+    },
+    activity(props) {
+      cursor = 0; effects.length = 0;
+      return expand(react.createElement(registered.tabs.find((tab) => tab.role === "activity").component, props));
     },
     remount(props) { state.length = 0; return this.render(props); },
     retire(key) { return registered.retire(key); },
@@ -1863,6 +1869,204 @@ test("transcript discovery stays within one agent and prefers the opened thread 
   assert.equal(openedSession(rows, { channelId: "channel", rootId: "another" }).threadId, "channel-session");
   assert.equal(openedSession(rows, { channelId: "unrelated" }), undefined);
   assert.match(rows.find((row) => row.channelId === "broken").problem, /New session/);
+});
+
+const transcriptPanel = (props) => ({ type: "host-transcript", props, children: [] });
+
+test("Activity uses the host viewer for saved sessions and maps focus, timing and posted replies", async (t) => {
+  const eventId = "a".repeat(64), author = "b".repeat(64), root = "c".repeat(64);
+  const sent = "d".repeat(64), steer = "e".repeat(64), earlier = "f".repeat(64);
+  const prompt = (id, body) => ({ item: { id, type: "userMessage", content: [{ type: "text", text: body }] } });
+  const request = `<thread-context>\n${JSON.stringify({ messages: [{ id: earlier }] })}\n</thread-context>
+<context>
+Thread root: ${root}
+</context>
+<buzz-event>
+${JSON.stringify({ id: eventId, pubkey: author, display_name: "Owner", content: "Exact content" })}
+Request: "Show the result"
+</buzz-event>`;
+  const buzzCall = (id, tool, fields) => ({ item: { id, server: BRIDGE_NAME, type: "mcpToolCall", tool,
+    arguments: { text: "Published" }, status: "completed", result: { content: [{ type: "text", text: `sent ${sent}\nwarning` }] }, ...fields } });
+  const f = fixture({ turnPages: [{ data: [
+    { id: "new-turn", startedAt: 5, completedAt: 7, status: "completed" },
+    { id: "old-turn", completedAt: 3, status: "interrupted" },
+  ] }], itemPages: {
+    "new-turn": [{ data: [
+      prompt("request", request),
+      prompt("follow-up", `<new-message-arrived-while-you-were-working>\n${JSON.stringify({ id: steer, content: "Follow-up" })}\n</new-message-arrived-while-you-were-working>`),
+      { item: { id: "thought", type: "reasoning", summary: ["Summary"], content: ["Raw reasoning"] } },
+      { item: { id: "command", type: "commandExecution", command: "/bin/zsh -lc 'pwd'", durationMs: 70 },
+        startedAtMs: 5100, completedAtMs: 5180 },
+      { item: { id: "edit", type: "fileChange", changes: [
+        { path: "/workspace/file", diff: "+first" },
+        { path: "/workspace/another file", diff: "-old\n+second" },
+      ] } },
+      buzzCall("posted", "reply_in_subthread"),
+      buzzCall("failed", "send", { error: { message: "Failed to post" } }),
+      buzzCall("external", "send", { server: "external" }),
+      { item: { id: "read", type: "mcpToolCall", server: BRIDGE_NAME, tool: "channel_get", durationMs: 10 },
+        completedAtMs: 6900 },
+      { item: { id: "answer", type: "agentMessage", text: "Local response" } },
+    ] }],
+  } });
+  const view = settingsView(f, transcriptPanel);
+  t.after(() => view.dispose());
+  const { store } = f.runtime;
+  store.write(store.key("agent", "channel"), { threadId: "channel-session", cwd: "/workspace" });
+  store.write(store.key("agent", `channel/${root}`), { threadId: "thread-session", cwd: "/workspace" });
+  const agent = f.delivery().agent;
+  const activity = (props) => view.all(view.activity({ agent, conversation: { channelId: "channel", rootId: root }, ...props }));
+  let elements = activity();
+  const panel = elements.find(({ type }) => type === "host-transcript").props;
+  assert.match(panel.readKey, /thread-session$/);
+  assert.equal(panel.working, false);
+  assert.equal(elements.some(({ props }) => props["aria-label"] === "Refresh transcript"), false);
+  view.runEffects();
+  assert.equal(f.processes.length, 0, "the host owns transcript scheduling when its viewer is available");
+  const signal = new AbortController().signal;
+  const { turns, more } = await panel.read(signal);
+  assert.equal(more, false);
+  const [old, latest] = turns;
+  assert.equal(old.newSession, true);
+  assert.equal(old.outcome, "stopped");
+  assert.equal(old.startedAt, 0);
+  assert.equal(old.endedAt, undefined);
+  assert.equal(latest.turnId, "new-turn");
+  assert.equal(latest.sessionId, "thread-session");
+  assert.equal(latest.threadRootId, root);
+  assert.equal(latest.startedAt, 5000);
+  assert.equal(latest.endedAt, 7000);
+  assert.equal(latest.outcome, "ended");
+  assert.deepEqual(latest.triggeringEventIds, [eventId, steer]);
+  const [first, follow, thought, command, edit, posted, failed, external, read, answer] = latest.items;
+  assert.deepEqual({ ...first, sections: first.sections.map(({ tag }) => tag) }, {
+    id: "request", at: 0, type: "prompt", text: "Show the result", author: "Owner", authorPubkey: author,
+    sections: ["thread-context", "context", "buzz-event"], steer: false,
+  });
+  assert.equal(follow.steer, true);
+  assert.equal(follow.text, "Follow-up");
+  assert.deepEqual(thought, { id: "thought", at: 0, type: "thought", text: "Summary" });
+  assert.equal(command.title, "pwd");
+  assert.equal(command.kind, "execute");
+  assert.equal(command.at, 5100);
+  assert.equal(command.completedAt, 5180);
+  assert.deepEqual(edit.paths, ["/workspace/file", "/workspace/another file"]);
+  assert.equal(edit.output, "/workspace/file\n+first\n\n/workspace/another file\n-old\n+second");
+  assert.deepEqual(posted, { id: "posted", at: 0, type: "message", text: "Published", posted: true, messageId: sent });
+  assert.equal(failed.type, "tool");
+  assert.equal(failed.status, "failed");
+  assert.equal(external.type, "tool");
+  assert.equal(read.title, "Buzz · channel get");
+  assert.equal(read.at, 0);
+  assert.equal(read.completedAt, undefined);
+  assert.equal(answer.posted, undefined);
+  const repeated = await panel.read(signal);
+  assert.equal(repeated.turns[0], old);
+  assert.equal(repeated.turns[1], latest);
+  const select = elements.find(({ type }) => type === "select");
+  select.props.onChange({ target: { value: store.key("agent", "channel") } });
+  assert.match(activity().find(({ type }) => type === "host-transcript").props.readKey, /channel-session$/);
+  let opened = false;
+  elements = activity({ initialTranscript: { opening: 1, done() { opened = true; } } });
+  assert.match(elements.find(({ type }) => type === "host-transcript").props.readKey, /thread-session$/);
+  view.runEffects();
+  assert.equal(opened, true);
+  assert.equal(activity({ agent: { ...agent, protection: {} } }).some(({ type }) => type === "host-transcript"), false);
+  assert.equal(f.processes.length, 2);
+});
+
+test("Activity refreshes the host transcript during work by reading only the held tail and newer turns", async (t) => {
+  const past = [
+    { id: "with-end", status: "interrupted", completedAt: 6, durationMs: 250 },
+    { id: "with-start", status: "interrupted", startedAt: 3, durationMs: 1500 },
+    { id: "untimed", status: "interrupted", startedAt: 1 },
+  ];
+  const page = { data: [{ id: "turn-1", status: "interrupted" }, ...past] };
+  let completed = false;
+  const f = fixture({ complete: false, turnPages: [page], itemPages: {
+    "turn-1": () => ({ data: [{ item: { id: "command", type: "commandExecution",
+      status: completed ? "completed" : "inProgress", aggregatedOutput: completed ? "/workspace" : "",
+      durationMs: completed ? 50 : null }, startedAtMs: 100 }] }),
+  } });
+  const view = settingsView(f, transcriptPanel);
+  t.after(() => view.dispose());
+  const accepted = deferred();
+  let activity;
+  const delivery = f.delivery({ acknowledged: accepted.resolve, workingUntil: (promise) => { activity = promise; } });
+  await view.run(delivery);
+  await accepted.promise;
+  const panel = () => view.all(view.activity({ agent: delivery.agent }))
+    .find(({ type }) => type === "host-transcript").props;
+  const signal = new AbortController().signal;
+  const live = panel(), { turns } = await live.read(signal);
+  const [untimed, withStart, withEnd, current] = turns;
+  assert.equal(live.working, true);
+  assert.equal(untimed.outcome, "stopped");
+  assert.equal(untimed.endedAt, undefined);
+  assert.equal(withStart.outcome, "stopped");
+  assert.equal(withStart.endedAt, 4500);
+  assert.equal(withEnd.outcome, "stopped");
+  assert.equal(withEnd.startedAt, 5750);
+  assert.equal(withEnd.endedAt, 6000);
+  assert.equal(current.outcome, undefined, "the persisted interruption is overlaid while the turn is owned");
+  assert.equal(current.items[0].status, "in_progress");
+  assert.equal(current.items[0].completedAt, undefined);
+  assert.equal(await live.readLatest(signal, []), undefined);
+  let callIndex = f.calls.length;
+  const same = await live.readLatest(signal, turns);
+  assert.equal(same[0], current);
+  assert.deepEqual(f.calls.slice(callIndex).filter(({ method }) => method === "thread/items/list")
+    .map(({ params }) => params.turnId), ["turn-1"]);
+  const before = JSON.stringify(turns);
+  completed = true;
+  const changed = await live.readLatest(signal, turns);
+  assert.equal(changed[0].turnId, current.turnId);
+  assert.equal(changed[0].items[0].output, "/workspace");
+  assert.equal(changed[0].items[0].completedAt, 150);
+  assert.equal(JSON.stringify(turns), before);
+  assert.equal(f.processes[0].ended, false);
+  await f.turns[0].finish();
+  await activity;
+  assert.equal(panel().working, false);
+  page.data = [{ id: "newer", status: "completed" }, { id: "turn-1", status: "completed" }, ...past];
+  callIndex = f.calls.length;
+  const appended = await panel().readLatest(signal, turns);
+  assert.deepEqual(appended.map(({ turnId }) => turnId), ["turn-1", "newer"]);
+  assert.equal(appended[0].outcome, "ended");
+  assert.deepEqual(f.calls.slice(callIndex).filter(({ method }) => method === "thread/items/list")
+    .map(({ params }) => params.turnId), ["newer", "turn-1"]);
+  const full = [...Array.from({ length: 19 }, (_, index) => ({ turnId: `older-${index}` })), current];
+  assert.equal(await panel().readLatest(signal, full), undefined, "a new turn at the cap requires a full refresh");
+  page.data = [{ id: "replaced", status: "completed" }];
+  callIndex = f.calls.length;
+  assert.equal(await panel().readLatest(signal, turns), undefined);
+  assert.equal(f.calls.slice(callIndex).some(({ method }) => method === "thread/items/list"), false);
+});
+
+test("Activity renders saved turns and Refresh through the Desktop 1.0.6 fallback", async (t) => {
+  const f = fixture({ turnPages: [{ data: [{ id: "saved-turn", status: "completed" }] }], itemPages: {
+    "saved-turn": [{ data: [{ item: { id: "answer", type: "agentMessage", text: "Saved reply" } }] }],
+  } });
+  const { store } = f.runtime;
+  store.write(store.key("agent", "channel"), { threadId: "saved-session", cwd: "/workspace" });
+  const view = settingsView(f);
+  t.after(() => view.dispose());
+  const agent = f.delivery().agent;
+  const render = (props = {}) => view.all(view.activity({ agent, ...props }));
+  assert.ok(render().find(({ props }) => props["aria-label"] === "Refresh transcript"));
+  view.runEffects();
+  await new Promise((resolve) => setImmediate(resolve));
+  const elements = render();
+  assert.ok(elements.some(({ props }) => props["aria-label"] === "Turn Completed"));
+  assert.ok(elements.some(({ children }) => children.includes("Saved reply")));
+  const refresh = elements.find(({ props }) => props["aria-label"] === "Refresh transcript");
+  refresh.props.onClick();
+  render();
+  view.runEffects();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.processes.length, 2);
+  assert.ok(f.processes.every(({ ended }) => ended));
+  assert.equal(render({ agent: { ...agent, protection: {} } }).some(({ type }) => type === "section"), false);
 });
 
 test("an accepted live session notifies the transcript before its turn finishes", async () => {
