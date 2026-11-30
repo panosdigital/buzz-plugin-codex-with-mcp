@@ -13,6 +13,7 @@ const MAX_PROCESS_AGE_MS = 10 * 60_000;
 // Each warm thread can also retain a Buzz bridge and Codex-managed MCP servers.
 const MAX_IDLE_PROCESSES = 2;
 const MCP_CALL_MATCH_MS = 5000;
+const BUZZ_MESSAGE_TOOLS = new Set(["send", "reply_in_subthread"]);
 
 class FrameTooLarge extends Error {
   constructor() { super("Codex output exceeded the frame limit."); }
@@ -38,7 +39,7 @@ function supportsTurnMetadata(userAgent) {
 
 function isFinalBuzzSend(message) {
   const call = message?.params;
-  return message?.method === "tools/call" && ["send", "reply_in_subthread"].includes(call?.name) &&
+  return message?.method === "tools/call" && BUZZ_MESSAGE_TOOLS.has(call?.name) &&
     call.arguments?.final === true;
 }
 
@@ -544,16 +545,24 @@ export function transcriptBlocks(text) {
   return blocks;
 }
 
+const text = (value) => typeof value === "string" ? value : "";
+const display = (value) => value == null ? "" : typeof value === "string" ? value : JSON.stringify(value, null, 2);
+const itemTitle = (type) => text(type).replace(/([a-z])([A-Z])/g, "$1 $2") || "Activity";
+const promptText = (item) => (item.content ?? []).map((part) =>
+  text(part.text) || (part.type === "text" ? "" : `[${part.type}]`)).join("\n");
+
+function transcriptRequest(raw) {
+  const quoted = [...raw.matchAll(/^Request: (".*")$/gm)].at(-1)?.[1];
+  try { if (quoted) return JSON.parse(quoted); } catch { /* Keep the original prompt. */ }
+  return raw;
+}
+
 export function transcriptItem(item) {
-  const text = (value) => typeof value === "string" ? value : "";
-  const display = (value) => value == null ? "" : typeof value === "string" ? value : JSON.stringify(value, null, 2);
   const result = { id: item.id, status: text(item.status), title: "Activity", text: "", detail: "", format: "markdown", detailFormat: "code" };
   switch (item.type) {
     case "userMessage": {
-      const raw = (item.content ?? []).map((part) => text(part.text) || (part.type === "text" ? "" : `[${part.type}]`)).join("\n");
-      const quoted = [...raw.matchAll(/^Request: (".*")$/gm)].at(-1)?.[1];
-      let request = raw;
-      try { if (quoted) request = JSON.parse(quoted); } catch { /* Keep the original prompt. */ }
+      const raw = promptText(item);
+      const request = transcriptRequest(raw);
       return { ...result, title: "Request", text: request, detail: request === raw ? "" : raw };
     }
     case "agentMessage": return text(item.text).trim() ? { ...result, title: "Response", text: text(item.text) } : undefined;
@@ -570,12 +579,137 @@ export function transcriptItem(item) {
     case "plan": return { ...result, title: "Plan", text: text(item.text) };
     case "webSearch": return { ...result, title: "Web search", detail: display(item.action ?? item.query) };
     case "contextCompaction": return { ...result, title: "Context compacted" };
-    default: return { ...result, title: text(item.type).replace(/([a-z])([A-Z])/g, "$1 $2") || "Activity",
+    default: return { ...result, title: itemTitle(item.type),
       text: "Details for this activity are unavailable in this viewer." };
   }
 }
 
-export async function readTranscript(host, saved, signal = new AbortController().signal) {
+const isSourceSection = ({ tag }) => tag === "buzz-event" || tag === "new-message-arrived-while-you-were-working";
+
+// The source section begins with the triggering event's JSON record.
+function sourceEvent({ body }) {
+  try { return JSON.parse(body.split("\n", 1)[0]); } catch { /* Older framing may be plain text. */ }
+}
+
+const buzzEventId = (value) => /^[0-9a-f]{64}$/.test(text(value)) ? value : undefined;
+const timestamp = (value) => Number.isFinite(value) && value > 0 ? value : undefined;
+const duration = (value) => Number.isFinite(value) && value >= 0 ? value : undefined;
+const TURN_OUTCOMES = new Map([["completed", "ended"], ["interrupted", "stopped"], ["failed", "error"]]);
+
+function splitPrompt(raw) {
+  const sections = [], loose = [];
+  let section;
+  for (const line of raw.split(/\r?\n/)) {
+    if (section) {
+      if (line === `</${section.tag}>`) {
+        sections.push({ tag: section.tag, body: section.lines.join("\n") });
+        section = undefined;
+      } else section.lines.push(line);
+      continue;
+    }
+    const tag = /^<([a-z][a-z0-9-]*)(?:\s[^<>]*)?>$/.exec(line)?.[1];
+    if (tag) section = { tag, lines: [], opening: line };
+    else loose.push(line);
+  }
+  if (section) loose.push(section.opening, section.lines.join("\n"));
+  const plain = loose.join("\n").trim();
+  if (plain) sections.push({ tag: "text", body: plain });
+  return sections;
+}
+
+function hostTranscriptItem({ item, startedAtMs, completedAtMs, outputDeferred }, steer) {
+  const started = timestamp(startedAtMs);
+  const base = { id: item.id, at: started ?? timestamp(completedAtMs) ?? 0 };
+  const tool = (fields) => {
+    const elapsed = duration(item.durationMs);
+    const completedAt = started && (timestamp(completedAtMs) ?? (elapsed === undefined ? undefined : started + elapsed));
+    const status = item.status === "inProgress" ? "in_progress" : item.status === "declined" ? "failed" : item.status;
+    return { ...base, at: started ?? 0, type: "tool", toolCallId: item.id, kind: "other",
+      status: status || "completed", input: "", output: "", diffs: [], paths: [],
+      truncated: outputDeferred === true, ...(completedAt && { completedAt }), ...fields };
+  };
+  switch (item.type) {
+    case "userMessage": {
+      const raw = promptText(item);
+      const sections = splitPrompt(raw);
+      const source = sections.find(isSourceSection);
+      const event = source && sourceEvent(source);
+      const framed = source?.body ?? raw;
+      const request = transcriptRequest(framed);
+      const author = text(event?.display_name) || text(event?.username) || text(event?.author);
+      const authorPubkey = buzzEventId(event?.pubkey);
+      return { ...base, type: "prompt", text: request !== framed
+        ? request : text(event?.content) || sections.find(({ tag }) => tag === "text")?.body || raw,
+        ...(author && { author }), ...(authorPubkey && { authorPubkey }), sections, steer };
+    }
+    case "agentMessage":
+      return text(item.text).trim() ? { ...base, type: "message", text: item.text } : undefined;
+    case "reasoning": {
+      const summary = (item.summary ?? []).map(text).filter((part) => part.trim()).join("\n\n");
+      return summary ? { ...base, type: "thought", text: summary } : undefined;
+    }
+    case "commandExecution":
+      return tool({ title: displayCommand(text(item.command)) || "Command", kind: "execute", output: text(item.aggregatedOutput) });
+    case "fileChange":
+      return tool({ title: "Edit files", kind: "edit",
+        paths: (item.changes ?? []).map(({ path }) => text(path)).filter(Boolean),
+        output: (item.changes ?? []).map(({ diff }) => text(diff)).filter(Boolean).join("\n") });
+    case "mcpToolCall":
+    case "dynamicToolCall": {
+      const server = item.server || item.namespace;
+      const buzz = server === BRIDGE_NAME || (item.type === "dynamicToolCall" && server === "buzz");
+      const failed = item.success === false || item.status === "failed" || item.status === "declined" ||
+        item.result?.isError === true || !!item.error;
+      if (buzz && BUZZ_MESSAGE_TOOLS.has(item.tool) && !failed && item.status !== "inProgress") {
+        const content = item.result?.content ?? item.contentItems;
+        const receipt = Array.isArray(content) && content.map((part) =>
+          /^sent ([0-9a-f]{64})\b/.exec(text(part?.text))?.[1]).find(Boolean);
+        if (receipt) return { ...base, type: "message",
+          text: text(item.arguments?.text) || "Buzz reply", posted: true, messageId: receipt };
+      }
+      const title = buzz && item.tool ? `Buzz · ${text(item.tool).replaceAll("_", " ")}`
+        : [server, item.tool].filter(Boolean).join(" · ") || "Tool call";
+      return tool({ title, input: display(item.arguments),
+        output: display(item.error ?? item.result ?? item.contentItems), ...(failed && { status: "failed" }) });
+    }
+    case "webSearch":
+      return tool({ title: "Web search", kind: "fetch", input: text(item.query), output: display(item.action) });
+    case "plan": return { ...base, type: "status", text: text(item.text) || "Plan" };
+    case "contextCompaction": return { ...base, type: "status", text: "Context compacted" };
+    default: return { ...base, type: "status", text: itemTitle(item.type) };
+  }
+}
+
+function hostTranscriptTurns(history, saved, previous) {
+  const prior = new Map(previous.map((turn) => [turn.turnId, turn]));
+  return history.turns.map((turn, index) => {
+    const { items } = turn;
+    const sections = items.flatMap((item) => item.type === "prompt" ? item.sections : []);
+    // Only source sections can focus this turn. History sections quote earlier events.
+    const triggeringEventIds = [...new Set(sections.filter(isSourceSection)
+      .map((section) => buzzEventId(sourceEvent(section)?.id)).filter(Boolean))];
+    const context = sections.find(({ tag }) => tag === "context")?.body ?? "";
+    const threadRootId = buzzEventId(/^Thread root: (\S+)$/m.exec(context)?.[1]) ?? saved.root ?? null;
+    const startedAt = (timestamp(turn.startedAt) ?? 0) * 1000;
+    const elapsed = duration(turn.durationMs);
+    const outcome = TURN_OUTCOMES.get(turn.status);
+    // The host calculates elapsed time from these two fields.
+    const endedAt = outcome && startedAt && ((timestamp(turn.completedAt) ?? 0) * 1000 ||
+      (elapsed === undefined ? undefined : startedAt + elapsed));
+    const old = prior.get(turn.id);
+    const next = { turnId: turn.id, sessionId: saved.threadId, channelId: saved.channelId, threadRootId,
+      triggeringEventIds, config: [], startedAt, partial: false, items,
+      newSession: index === 0 && !history.more,
+      ...(endedAt && { endedAt }), ...(outcome && { outcome }),
+      ...(turn.status === "interrupted" && { stopReason: "interrupted" }),
+      ...(text(turn.error?.message) && { error: turn.error.message }) };
+    return old && JSON.stringify(old) === JSON.stringify(next) ? old : next;
+  });
+}
+
+async function readThreadHistory(host, saved, { signal = new AbortController().signal, native, held } = {}) {
+  const anchor = held?.at(-1);
+  if (held && anchor?.sessionId !== saved.threadId) return;
   let rpc;
   const stop = () => { void rpc?.close().catch(() => {}); };
   const open = async () => {
@@ -589,21 +723,34 @@ export async function readTranscript(host, saved, signal = new AbortController()
     signal.throwIfAborted();
     await open();
     const turns = [], cursors = new Set();
-    let cursor;
+    let cursor, anchorIndex = -1;
     do {
       signal.throwIfAborted();
       const page = await rpc.request("thread/turns/list", { threadId: saved.threadId,
         limit: TRANSCRIPT_TURNS - turns.length, sortDirection: "desc", itemsView: "notLoaded", ...(cursor ? { cursor } : {}) });
       turns.push(...page.data);
       cursor = page.nextCursor;
+      if (anchor) {
+        anchorIndex = turns.findIndex(({ id }) => id === anchor.turnId);
+        if (anchorIndex !== -1) break;
+      }
       if (cursor && cursors.has(cursor)) throw new Error("Codex repeated a transcript page.");
       if (cursor) cursors.add(cursor);
       if (!page.data.length) break;
     } while (cursor && turns.length < TRANSCRIPT_TURNS);
+    let more = !!cursor;
+    if (anchor) {
+      // The host falls back to a full read when the tail cannot extend its
+      // current view, or when it needs to trim the Activity tab's turn limit.
+      if (anchorIndex === -1 || held.length + anchorIndex > TRANSCRIPT_TURNS) return;
+      more ||= turns.length > anchorIndex + 1;
+      turns.length = anchorIndex + 1;
+    }
     let size = 10;
+    const loaded = [];
     for (const turn of turns) {
       const items = [], seen = new Set();
-      let next;
+      let next, prompts = 0;
       for (;;) {
         signal.throwIfAborted();
         let page;
@@ -617,16 +764,20 @@ export async function readTranscript(host, saved, signal = new AbortController()
           await open();
           continue;
         }
-        items.push(...page.data.map(({ item }) => transcriptItem(item)).filter(Boolean));
+        for (const entry of page.data) {
+          const item = native ? hostTranscriptItem(entry, entry.item.type === "userMessage" && prompts++ > 0)
+            : transcriptItem(entry.item);
+          if (item) items.push(item);
+        }
         next = page.nextCursor;
         if (next && seen.has(next)) throw new Error("Codex repeated a transcript item page.");
         if (next) seen.add(next);
         if (!page.data.length || !next) break;
       }
-      turn.items = items;
+      loaded.push({ ...turn, items });
     }
     signal.throwIfAborted();
-    return { turns: turns.reverse(), more: !!cursor };
+    return { turns: loaded.reverse(), more };
   } catch (error) {
     signal.throwIfAborted();
     throw error;
@@ -634,6 +785,10 @@ export async function readTranscript(host, saved, signal = new AbortController()
     signal.removeEventListener("abort", stop);
     await rpc?.close();
   }
+}
+
+export function readTranscript(host, saved, signal) {
+  return readThreadHistory(host, saved, { signal });
 }
 
 export async function cleanTerminals(rpc, threadId) {
@@ -890,16 +1045,20 @@ export class CodexMcpRuntime {
       effort: config.effort || normalized.model_reasoning_effort, catalog: sortedCatalog });
     return { account, normalized, signature, catalog };
   }
-  async transcript(saved, signal) {
-    const result = await readTranscript(this.host, saved, signal);
+  async readHistory(saved, options) {
+    const result = await readThreadHistory(this.host, saved, options);
+    if (!result) return;
     // A disposable reader sees persisted state, which can label a running turn
     // interrupted. Overlay only the turn this runtime still owns after reading.
     const active = this.connections.get(saved.key);
-    if (active?.threadId === saved.threadId && active.turnId) {
-      const turn = result.turns.find((turn) => turn.id === active.turnId);
-      if (turn) { turn.status = "inProgress"; turn.error = null; turn.completedAt = null; }
-    }
+    if (active?.threadId === saved.threadId && active.turnId)
+      return { ...result, turns: result.turns.map((turn) => turn.id === active.turnId
+        ? { ...turn, status: "inProgress", error: null, completedAt: null } : turn) };
     return result;
+  }
+
+  transcript(saved, signal) {
+    return this.readHistory(saved, { signal });
   }
 
   async run(delivery) {
@@ -1335,7 +1494,7 @@ export class SettingsDraft {
   }
 }
 
-function components(React, host, runtime) {
+function components(React, host, runtime, Transcript) {
   const h = React.createElement;
   // The host remounts the editor between Identity and Settings. Keep drafts
   // and in-flight saves in memory for this plugin lifetime, isolated by agent.
@@ -1510,6 +1669,28 @@ function components(React, host, runtime) {
         block.type === "plain" ? block.text : inline(block.text));
       }));
   }
+  const paragraph = (content, props = {}) => h("p", { className: "buzz-field-description", style: { margin: 0 }, ...props }, content);
+  const moreTurns = () => paragraph(`Showing the latest ${TRANSCRIPT_TURNS} turns. Earlier turns remain in Codex’s session history.`);
+
+  function HostTranscript({ agent, selected, readKey, working }) {
+    const previous = React.useRef([]);
+    const read = async (signal, held) => {
+      if (selected.problem) throw new Error(selected.problem);
+      const history = await runtime.readHistory(selected, { signal, native: true, held });
+      signal.throwIfAborted();
+      if (!history) return;
+      const turns = hostTranscriptTurns(history, selected, held ?? previous.current);
+      previous.current = held ? [...held.slice(0, -1), ...turns] : turns;
+      return { turns, more: history.more };
+    };
+    return h(Transcript, { agent, working, readKey, read,
+      readLatest: async (signal, held) => (await read(signal, held))?.turns,
+      reading: "Reading the Codex transcript…",
+      failed: "Could not read the Codex transcript",
+      missing: paragraph("The Codex transcript is unavailable on this computer."),
+      notes: (data) => data.more ? moreTurns() : undefined });
+  }
+
   function Activity({ agent, conversation, initialTranscript }) {
     const conversationId = React.useId();
     const [, setRevision] = React.useState(0);
@@ -1520,12 +1701,13 @@ function components(React, host, runtime) {
     if (initialTranscript) opening.current = initialTranscript.opening;
     React.useEffect(() => runtime.subscribe(() => setRevision((value) => value + 1)), []);
     React.useEffect(() => {
+      if (Transcript || agent.protection) return;
       const visible = () => { if (!document.hidden) setRefresh((value) => value + 1); };
       globalThis.document?.addEventListener("visibilitychange", visible);
       return () => globalThis.document?.removeEventListener("visibilitychange", visible);
-    }, []);
+    }, [!!agent.protection]);
     const context = `${agent.key}/${conversation?.channelId ?? ""}/${conversation?.rootId ?? ""}`;
-    const rows = runtime.store.list(agent.key);
+    const rows = agent.protection ? [] : runtime.store.list(agent.key);
     const here = openedSession(rows, conversation);
     const selected = choice?.context === context && choice.opening === opening.current
       ? rows.find((row) => row.key === choice.key) : here;
@@ -1533,7 +1715,7 @@ function components(React, host, runtime) {
     const working = !!selected && runtime.state(agent, selected) === "active";
     React.useEffect(() => { initialTranscript?.done(); }, [context, initialTranscript?.opening]);
     React.useEffect(() => {
-      if (!selected || agent.protection) return;
+      if (Transcript || !selected || agent.protection) return;
       const controller = new AbortController();
       let timer;
       const load = async () => {
@@ -1555,7 +1737,6 @@ function components(React, host, runtime) {
       return () => { controller.abort(); clearTimeout(timer); };
     }, [readKey, working, refresh, !!agent.protection]);
     const shown = read?.key === readKey ? read : undefined;
-    const paragraph = (content, props = {}) => h("p", { className: "buzz-field-description", style: { margin: 0 }, ...props }, content);
     const status = (value) => ({ inProgress: "Working", completed: "Completed", interrupted: "Stopped", failed: "Failed" })[value] || value;
     if (agent.protection) return paragraph("This plugin cannot read protected-agent transcripts.");
     return h("div", { "data-buzz-ui": "", style: { display: "grid", minWidth: 0, gap: "var(--space-6)" } },
@@ -1575,13 +1756,14 @@ function components(React, host, runtime) {
             "aria-hidden": true, focusable: false, style: { position: "absolute", insetInlineEnd: "var(--space-3)", top: "50%",
               transform: "translateY(-50%)", width: "var(--space-4)", height: "var(--space-4)", pointerEvents: "none", color: "var(--text-subtle)" } },
           h("path", { d: "m6 9 6 6 6-6", strokeLinecap: "round", strokeLinejoin: "round" }))),
-        button("Refresh", { "aria-label": "Refresh transcript", "data-variant": "outline", disabled: !selected || shown?.busy,
+        !Transcript && button("Refresh", { "aria-label": "Refresh transcript", "data-variant": "outline", disabled: !selected || shown?.busy,
           onClick: () => setRefresh((value) => value + 1) }))),
       !selected && paragraph("No Codex session is saved for this conversation yet. Send the agent a message to start one.", { role: "status" }),
-      selected && !shown?.data && !shown?.error && paragraph("Reading the Codex transcript…", { role: "status" }),
+      Transcript && selected && h(HostTranscript, { key: readKey, agent, selected, readKey, working }),
+      !Transcript && selected && !shown?.data && !shown?.error && paragraph("Reading the Codex transcript…", { role: "status" }),
       shown?.error && paragraph(shown.error, { role: "alert", className: "buzz-field-error" }),
-      selected && paragraph(working ? "Working · Transcript updates automatically." : "Saved Codex transcript", { role: "status" }),
-      shown?.data?.more && paragraph(`Showing the latest ${TRANSCRIPT_TURNS} turns. Earlier turns remain in Codex’s session history.`),
+      !Transcript && selected && paragraph(working ? "Working · Transcript updates automatically." : "Saved Codex transcript", { role: "status" }),
+      shown?.data?.more && moreTurns(),
       shown?.data && !shown.data.turns.length && paragraph("This Codex session has no recorded turns yet."),
       shown?.data?.turns.map((turn) => h("section", { key: turn.id, "aria-label": `Turn ${status(turn.status)}`,
         style: { display: "grid", minWidth: 0, gap: "var(--space-3)", borderTop: "1px solid var(--border-standard)", paddingTop: "var(--space-4)" } },
@@ -1621,7 +1803,7 @@ export function apply(ctx) {
       !ctx.host?.spawn || !ctx.host?.serveMcp || !ctx.host?.resolveDirectory || !ctx.host?.readFile)
     throw new Error("Codex with MCP requires the Buzz 1.x desktop plugin API and approved process, MCP and file access. Buzz 0.5 is unsupported.");
   const runtime = new CodexMcpRuntime(ctx.host, kit, globalThis.localStorage);
-  const { Create, Settings, Activity, HarnessIcon, clearDraft } = components(ctx.react, ctx.host, runtime);
+  const { Create, Settings, Activity, HarnessIcon, clearDraft } = components(ctx.react, ctx.host, runtime, ctx.agents.ui?.Transcript);
   ctx.agents.register({
     id: "codex-mcp",
     title: "Codex with MCP",
