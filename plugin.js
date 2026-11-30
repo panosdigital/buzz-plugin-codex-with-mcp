@@ -550,6 +550,8 @@ const display = (value) => value == null ? "" : typeof value === "string" ? valu
 const itemTitle = (type) => text(type).replace(/([a-z])([A-Z])/g, "$1 $2") || "Activity";
 const promptText = (item) => (item.content ?? []).map((part) =>
   text(part.text) || (part.type === "text" ? "" : `[${part.type}]`)).join("\n");
+const fileChangeOutput = (changes) => changes
+  .map(({ path, diff }) => `${text(path)}\n${text(diff)}`).join("\n\n");
 
 function transcriptRequest(raw) {
   const quoted = [...raw.matchAll(/^Request: (".*")$/gm)].at(-1)?.[1];
@@ -571,8 +573,7 @@ export function transcriptItem(item) {
       return summary ? { ...result, title: "Thinking", detail: summary, detailFormat: "markdown" } : undefined;
     }
     case "commandExecution": return { ...result, title: "Command", format: "code", text: displayCommand(text(item.command)), detail: text(item.aggregatedOutput) };
-    case "fileChange": return { ...result, title: "File changes", detail: (item.changes ?? [])
-      .map((change) => `${text(change.path)}\n${text(change.diff)}`).join("\n\n") };
+    case "fileChange": return { ...result, title: "File changes", detail: fileChangeOutput(item.changes ?? []) };
     case "mcpToolCall":
     case "dynamicToolCall": return { ...result, title: [item.server || item.namespace, item.tool].filter(Boolean).join(" · ") || "Tool call",
       detail: [display(item.arguments), display(item.error ?? item.result ?? item.contentItems)].filter(Boolean).join("\n\n") };
@@ -653,7 +654,7 @@ function hostTranscriptItem({ item, startedAtMs, completedAtMs, outputDeferred }
     case "fileChange":
       return tool({ title: "Edit files", kind: "edit",
         paths: (item.changes ?? []).map(({ path }) => text(path)).filter(Boolean),
-        output: (item.changes ?? []).map(({ diff }) => text(diff)).filter(Boolean).join("\n") });
+        output: fileChangeOutput(item.changes ?? []) });
     case "mcpToolCall":
     case "dynamicToolCall": {
       const server = item.server || item.namespace;
@@ -690,11 +691,14 @@ function hostTranscriptTurns(history, saved, previous) {
       .map((section) => buzzEventId(sourceEvent(section)?.id)).filter(Boolean))];
     const context = sections.find(({ tag }) => tag === "context")?.body ?? "";
     const threadRootId = buzzEventId(/^Thread root: (\S+)$/m.exec(context)?.[1]) ?? saved.root ?? null;
-    const startedAt = (timestamp(turn.startedAt) ?? 0) * 1000;
     const elapsed = duration(turn.durationMs);
     const outcome = TURN_OUTCOMES.get(turn.status);
-    // The host calculates elapsed time from these two fields.
-    const endedAt = outcome && startedAt && ((timestamp(turn.completedAt) ?? 0) * 1000 ||
+    const completedAt = (timestamp(turn.completedAt) ?? 0) * 1000;
+    // Recover the start from a recorded completion and duration when possible.
+    // The host needs both timestamps to display an elapsed time.
+    const derivedStart = outcome && elapsed !== undefined && completedAt > elapsed ? completedAt - elapsed : 0;
+    const startedAt = (timestamp(turn.startedAt) ?? 0) * 1000 || derivedStart;
+    const endedAt = outcome && startedAt && (completedAt ||
       (elapsed === undefined ? undefined : startedAt + elapsed));
     const old = prior.get(turn.id);
     const next = { turnId: turn.id, sessionId: saved.threadId, channelId: saved.channelId, threadRootId,
