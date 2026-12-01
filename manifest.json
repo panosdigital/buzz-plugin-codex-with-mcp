@@ -2,7 +2,11 @@
   "id": "digital.panos.buzz-plugin-codex-with-mcp",
   "name": "Codex with MCP",
   "apiVersion": 1,
-  "description": "Run local Codex agents with their enabled MCP servers in Buzz 1.x.",
+  "description": "Run local Codex agents in Buzz with your configured MCP servers. Requires a signed-in Codex CLI.",
+  "discovery": {
+    "category": "agents",
+    "tags": ["codex", "mcp", "agent-harness"]
+  },
   "host": {
     "files": true,
     "mcp": true,
