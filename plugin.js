@@ -18,7 +18,6 @@ const USAGE_READERS = 4;
 const USAGE_SETTLE_MS = 2000;
 const USAGE_PAGE_BYTES = 4 * 1024 * 1024;
 const OVERSIZED_ROLLOUT = Symbol("oversized rollout");
-const OVERSIZED_USAGE_GAP = "The rollout exceeds this Buzz build’s 50 MB file read limit";
 const SUBAGENT_SOURCES = ["subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther"];
 
 class FrameTooLarge extends Error {
@@ -920,6 +919,18 @@ async function usageFile(host, { id, path }, root, signal) {
       tail = lines.pop();
       return lines.every((line) => digest.read(line, true));
     };
+    const readHost = async (load) => {
+      try {
+        const data = await load();
+        signal.throwIfAborted();
+        return data;
+      } catch (error) {
+        signal.throwIfAborted();
+        // A filesystem failure belongs to this rollout. Keep native details
+        // private and let the caller mark the session incomplete.
+        if (error?.message === `${path} is larger than 50 MB`) return OVERSIZED_ROLLOUT;
+      }
+    };
     if (typeof host.readFilePage === "function") {
       let offset = 0, size;
       // Take the size from the first page so an active rollout cannot extend
@@ -927,8 +938,8 @@ async function usageFile(host, { id, path }, root, signal) {
       do {
         signal.throwIfAborted();
         const end = Math.min(offset + USAGE_PAGE_BYTES, size ?? Infinity);
-        const page = await host.readFilePage(path, offset, end);
-        signal.throwIfAborted();
+        const page = await readHost(() => host.readFilePage(path, offset, end));
+        if (!page || page === OVERSIZED_ROLLOUT) return page;
         size ??= page.size;
         const bytes = page.bytes.subarray(0, Math.max(0, size - offset));
         if (!read(bytes, true)) return digest.result();
@@ -937,18 +948,12 @@ async function usageFile(host, { id, path }, root, signal) {
       } while (offset < size);
       tail += decoder.decode();
     } else {
-      const bytes = await host.readFile(path);
-      signal.throwIfAborted();
+      const bytes = await readHost(() => host.readFile(path));
+      if (!bytes || bytes === OVERSIZED_ROLLOUT) return bytes;
       if (!read(bytes, false)) return digest.result();
     }
     digest.read(tail, false);
     return digest.result();
-  } catch (error) {
-    signal.throwIfAborted();
-    const message = error?.message;
-    if (message?.endsWith(": No such file")) return;
-    if (message === `${path} is larger than 50 MB`) return OVERSIZED_ROLLOUT;
-    throw error;
   } finally {
     const next = usageFileWaiters.shift();
     if (next) next();
@@ -1045,13 +1050,13 @@ async function usageSnapshot(host, thread, root, { descendants, unverified }, si
 
 const sortUsage = (a, b) => b.lastAt - a.lastAt || a.id.localeCompare(b.id);
 
-function oversizedUsage(thread, place, earlier) {
+function incompleteUsage(thread, gap, place, earlier) {
   const lastAt = thread.updatedAt * 1000;
   return {
     id: thread.id, ...place,
     startedAt: earlier?.startedAt ?? timestamp(thread.createdAt * 1000) ?? lastAt,
     lastAt: Math.max(earlier?.lastAt ?? 0, lastAt),
-    gaps: [...(earlier?.gaps ?? []), OVERSIZED_USAGE_GAP],
+    gaps: [...(earlier?.gaps ?? []), gap],
     observations: earlier?.observations ?? [],
   };
 }
@@ -1073,7 +1078,7 @@ export function createUsageReader(host, { ownerReadable, savedSessions } = {}) {
       const roots = threads.filter((thread) => !thread.parentThreadId &&
         !thread.source?.subAgent && !thread.forkedFromId && !thread.attachedToThreadId);
       const queue = [...new Map(roots.map((thread) => [thread.id, thread])).values()];
-      const earlier = cache, reads = new Map(), sessions = [], oversized = [];
+      const earlier = cache, reads = new Map(), sessions = [], unreadable = [];
       const now = Date.now();
       const worker = async () => {
         for (let thread; (thread = queue.shift());) {
@@ -1083,16 +1088,17 @@ export function createUsageReader(host, { ownerReadable, savedSessions } = {}) {
           let root = cached?.stamp === stamp ? cached.root : undefined;
           if (!root) {
             root = await usageFile(host, thread, true, signal);
-            if (root === OVERSIZED_ROLLOUT) {
+            if (root === undefined || root === OVERSIZED_ROLLOUT) {
+              const gap = root === OVERSIZED_ROLLOUT
+                ? "The rollout exceeds this Buzz build’s 50 MB file read limit" : "The rollout is unavailable";
               if (cached?.root.owner && cached.path === thread.path) {
                 reads.set(thread.id, cached);
-                sessions.push({ owner: cached.root.owner, session: oversizedUsage(thread, cached.root.owner.place,
+                sessions.push({ owner: cached.root.owner, session: incompleteUsage(thread, gap, cached.root.owner.place,
                   cached.session ?? { startedAt: cached.root.first, lastAt: cached.root.last,
                     observations: cached.root.observations }) });
-              } else oversized.push(thread);
+              } else unreadable.push({ thread, gap });
               continue;
             }
-            if (root === undefined) continue;
           }
           const settled = usageSettled(thread, now) && !root.unfinished && !root.unreadable;
           if (settled) reads.set(thread.id, { stamp, path: thread.path, root });
@@ -1115,7 +1121,7 @@ export function createUsageReader(host, { ownerReadable, savedSessions } = {}) {
       await Promise.all(Array.from({ length: USAGE_READERS }, worker));
       signal.throwIfAborted();
       cache = reads;
-      return { sessions, oversized };
+      return { sessions, unreadable };
     } finally {
       controller.abort();
       signal.removeEventListener("abort", stop);
@@ -1146,14 +1152,14 @@ export function createUsageReader(host, { ownerReadable, savedSessions } = {}) {
       signal.throwIfAborted();
       const sessions = result.sessions.filter(({ owner }) =>
         owner.key === agent.key && owner.pubkey === agent.pubkey).map(({ session }) => session);
-      if (result.oversized.length && savedSessions && usageMembership(agent.key, agent.pubkey)) {
+      if (result.unreadable.length && savedSessions && usageMembership(agent.key, agent.pubkey)) {
         const bindings = new Map(savedSessions(agent.key).filter((row) => row.threadId)
           .map((row) => [row.threadId, row]));
-        for (const thread of result.oversized) {
+        for (const { thread, gap } of result.unreadable) {
           const binding = bindings.get(thread.id);
           if (binding?.cwd && binding.cwd === thread.cwd) {
             const { channelId, root } = binding;
-            sessions.push(oversizedUsage(thread, { channelId, ...(root && { root }) }));
+            sessions.push(incompleteUsage(thread, gap, { channelId, ...(root && { root }) }));
           }
         }
       }

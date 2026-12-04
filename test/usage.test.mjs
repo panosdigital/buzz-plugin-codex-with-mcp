@@ -191,6 +191,49 @@ test("legacy file limits preserve readable sessions and mark only verified overs
   assert.deepEqual(after[1], before[1]);
 });
 
+for (const mode of ["whole-file", "paged"]) {
+  test(`${mode} rollout failures stay scoped to their verified sessions`, async () => {
+    const first = thread("first");
+    const child = thread("child", { parentThreadId: first.id });
+    const second = thread("second");
+    const missingRoot = thread("unreadable-root", { cwd: "/workspace" });
+    const other = { ...agent, key: `${agent.pubkey}@other` };
+    const files = new Map([
+      [first.path, root(used({ output_tokens: 11 }))],
+      [child.path, file(used({ output_tokens: 12 }, { response_id: "child-response" }))],
+      [second.path, file(developer(), message("user", wrap(context(other.key))), used({ output_tokens: 22 }))],
+    ]);
+    let childReadable = false;
+    const f = fixture([first, child, second, missingRoot], files, {
+      read(path) {
+        if (path === missingRoot.path || (path === child.path && !childReadable))
+          throw new Error(`Could not read ${path}: Permission denied`);
+      },
+      savedSessions: (key) => key === agent.key
+        ? [{ threadId: missingRoot.id, cwd: missingRoot.cwd, channelId: "saved" }] : [],
+    });
+    if (mode === "paged") f.host.readFilePage = async (path, start, end) => {
+      const bytes = await f.host.readFile(path);
+      return { bytes: bytes.subarray(start, end), size: bytes.length };
+    };
+    const options = () => ({ since, signal: signal() });
+    const [affected, unaffected] = await Promise.all([f.usage(agent, options()), f.usage(other, options())]);
+    assert.equal(f.processes.length, 1);
+    assert.deepEqual(affected.map(({ id }) => id), [first.id, missingRoot.id]);
+    assert.deepEqual(affected[0].observations.map(({ tokens }) => tokens.output), [11]);
+    assert.deepEqual(affected[0].gaps, ["A subagent’s rollout is unavailable"]);
+    assert.deepEqual(affected[1].observations, []);
+    assert.deepEqual(affected[1].gaps, ["The rollout is unavailable"]);
+    assert.deepEqual(unaffected.map(({ id }) => id), [second.id]);
+    assert.deepEqual(unaffected[0].observations.map(({ tokens }) => tokens.output), [22]);
+    assert.deepEqual(unaffected[0].gaps, []);
+    childReadable = true;
+    const [recovered] = await f.usage(agent, options());
+    assert.deepEqual(recovered.observations.map(({ tokens }) => tokens.output), [11, 12]);
+    assert.deepEqual(recovered.gaps, []);
+  });
+}
+
 test("paged rollout reads accept UTF-8 and JSONL records split between chunks", async () => {
   const main = thread("root");
   const bytes = new TextEncoder().encode(file(developer(), message("user", wrap(
