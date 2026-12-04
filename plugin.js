@@ -905,7 +905,7 @@ function usageDigest(id, root) {
 // Keep the limit across simultaneous dashboard reads of different agents.
 let usageFilesInFlight = 0;
 const usageFileWaiters = [];
-async function usageFile(host, { id, path }, root, signal) {
+async function usageFile(host, { id, path, updatedAt }, root, signal) {
   if (typeof path !== "string" || !path.endsWith(".jsonl")) return;
   if (usageFilesInFlight < USAGE_READERS) usageFilesInFlight++;
   else await new Promise((resolve) => usageFileWaiters.push(resolve));
@@ -939,7 +939,15 @@ async function usageFile(host, { id, path }, root, signal) {
         signal.throwIfAborted();
         const end = Math.min(offset + USAGE_PAGE_BYTES, size ?? Infinity);
         const page = await readHost(() => host.readFilePage(path, offset, end));
-        if (!page || page === OVERSIZED_ROLLOUT) return page;
+        if (!page || page === OVERSIZED_ROLLOUT) {
+          const partial = digest.result();
+          // A failed page leaves its buffered line unverified. Keep only the
+          // complete records already read, and only attribute a proven root.
+          if (offset > 0 && (!root || partial.owner)) {
+            return { ...partial, last: Math.max(partial.last, updatedAt * 1000), pageReadFailed: true };
+          }
+          return page;
+        }
         size ??= page.size;
         const bytes = page.bytes.subarray(0, Math.max(0, size - offset));
         if (!read(bytes, true)) return digest.result();
@@ -1017,6 +1025,7 @@ const usageSettled = (thread, now) => thread.updatedAt * 1000 < now - USAGE_SETT
 async function usageSnapshot(host, thread, root, { descendants, unverified }, signal) {
   let { first, last, unreadable, unfinished } = root;
   const gaps = [], observations = [...root.observations];
+  if (root.pageReadFailed) gaps.push("Part of the rollout could not be read");
   if (unverified) gaps.push("A subagent’s parent could not be verified");
   for (const child of descendants) {
     const digest = await usageFile(host, child, false, signal);
@@ -1028,6 +1037,7 @@ async function usageSnapshot(host, thread, root, { descendants, unverified }, si
       gaps.push("A subagent’s rollout is unavailable");
       continue;
     }
+    if (digest.pageReadFailed) gaps.push("Part of a subagent’s rollout could not be read");
     first = Math.min(first, digest.first);
     last = Math.max(last, digest.last);
     unreadable += digest.unreadable;
@@ -1100,7 +1110,7 @@ export function createUsageReader(host, { ownerReadable, savedSessions } = {}) {
               continue;
             }
           }
-          const settled = usageSettled(thread, now) && !root.unfinished && !root.unreadable;
+          const settled = usageSettled(thread, now) && !root.unfinished && !root.unreadable && !root.pageReadFailed;
           if (settled) reads.set(thread.id, { stamp, path: thread.path, root });
           if (!root.owner || !root.last) continue;
           const tree = await usageDescendants(rpc, signal, thread.id);

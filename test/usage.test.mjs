@@ -234,6 +234,48 @@ for (const mode of ["whole-file", "paged"]) {
   });
 }
 
+test("a later page failure preserves verified root and subagent records without claiming unknown roots", async () => {
+  const updatedAt = start / 1000 + 1;
+  const main = thread("root", { updatedAt });
+  const child = thread("child", { parentThreadId: main.id, updatedAt });
+  const unknown = thread("unknown", { updatedAt });
+  const second = thread("second", { updatedAt });
+  const other = { ...agent, key: `${agent.pubkey}@other` };
+  const earlyRoot = used({ output_tokens: 11 }, {}, start + 100);
+  const earlyChild = used({ output_tokens: 12 }, { response_id: "r2" }, start + 200);
+  const laterRoot = used({ output_tokens: 13 }, { response_id: "r3" }, start + 600);
+  const pages = new Map([
+    [main.path, [root(earlyRoot) + laterRoot.slice(0, -4), laterRoot.slice(-4) + "\n"]],
+    [child.path, [file(earlyChild), file(used({ output_tokens: 14 }, { response_id: "r4" }, start + 700))]],
+    [unknown.path, [file(developer()), file(earlyRoot)]],
+    [second.path, [file(developer(), message("user", wrap(context(other.key))), used({ output_tokens: 22 })), ""]],
+  ]);
+  const f = fixture([main, child, unknown, second], new Map());
+  let canReadLaterPages = false;
+  f.host.readFilePage = async (path, offset) => {
+    const [first, later] = pages.get(path).map((page) => new TextEncoder().encode(page));
+    if (offset === 0) return { bytes: first, size: first.length + later.length };
+    assert.equal(offset, first.length);
+    if (!canReadLaterPages) throw new Error(`Could not read ${path}: Permission denied`);
+    return { bytes: later, size: first.length + later.length };
+  };
+  const options = () => ({ since: start + 400, signal: signal() });
+  const [affected, unaffected] = await Promise.all([f.usage(agent, options()), f.usage(other, options())]);
+  assert.deepEqual(affected.map(({ id }) => id), [main.id]);
+  assert.equal(affected[0].lastAt, updatedAt * 1000);
+  assert.deepEqual(affected[0].observations.map(({ tokens }) => tokens.output), [11, 12]);
+  assert.deepEqual(affected[0].gaps, [
+    "Part of the rollout could not be read", "Part of a subagent’s rollout could not be read",
+  ]);
+  assert.deepEqual(unaffected.map(({ id }) => id), [second.id]);
+  assert.deepEqual(unaffected[0].observations.map(({ tokens }) => tokens.output), [22]);
+  assert.deepEqual(unaffected[0].gaps, []);
+  canReadLaterPages = true;
+  const [recovered] = await f.usage(agent, options());
+  assert.deepEqual(recovered.observations.map(({ tokens }) => tokens.output), [11, 12, 13, 14]);
+  assert.deepEqual(recovered.gaps, []);
+});
+
 test("paged rollout reads accept UTF-8 and JSONL records split between chunks", async () => {
   const main = thread("root");
   const bytes = new TextEncoder().encode(file(developer(), message("user", wrap(
