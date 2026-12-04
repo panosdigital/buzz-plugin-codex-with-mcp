@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, realpath, writeFile, rm, access } from "node:fs/promises";
+import { mkdtemp, open, readFile, realpath, writeFile, rm, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,7 +19,7 @@ const usagePubkey = "a".repeat(64);
 const usageIdentity = `You are Smoke agent (pubkey ${usagePubkey}).`;
 const usageChannel = "runtime-smoke";
 const firstRequest = "Run the local approval fixture.";
-const usagePrompt = ["<context>", "Scope: channel", "Session scope: channel", `Channel: ${usageChannel}`, "Agent: fixture",
+const usagePrompt = ["<context>", "Scope: channel", "Session scope: channel", `Channel: ${usageChannel}`, `Agent: ${usagePubkey}`,
   "</context>", "", "<buzz-event>", JSON.stringify({ kind: 9, content: firstRequest }), "</buzz-event>"].join("\n");
 const published = [], modelInputs = [], turnStarts = [];
 let bridgeReads = 0;
@@ -304,14 +304,15 @@ try {
   assert.equal(modelInputs.length, requestsBeforeRead, "reading history must not call the model");
   assert.equal(initializations, initBeforeRead, "reading history must not reconnect the Buzz MCP bridge");
   await assert.rejects(access(startMarker), "reading history must not start configured MCP programs");
-  const usage = createUsageReader({
+  const usageHost = {
     spawn: nativeSpawn,
     readFile: async (path) => {
       assert.ok((await realpath(path)).startsWith((await realpath(temporaryDirectory)) + "/"));
       return readFile(path);
     },
-  });
-  const usageAgent = { key: "fixture", pubkey: usagePubkey };
+  };
+  const usage = createUsageReader(usageHost, { ownerReadable: () => true });
+  const usageAgent = { key: usagePubkey, pubkey: usagePubkey };
   const usageOptions = () => ({ since: Date.now() - 60_000, signal: AbortSignal.timeout(20_000) });
   const [recorded] = await usage(usageAgent, usageOptions());
   assert.equal(recorded.id, thread.id);
@@ -400,7 +401,7 @@ try {
   assert.equal(choices.models[0].effort, "high");
   const pick = choices.models[0].efforts.find(({ id }) => id === "low");
   assert.ok(pick, "the real catalog must offer the effort the owner can pick");
-  runtime.store.write(runtime.store.key("fixture", "runtime-smoke"), {
+  runtime.store.write(runtime.store.key(agent.key, usageChannel), {
     threadId: thread.id, cwd: temporaryDirectory, cursor: "fixture",
   });
   const beforeLargeResume = modelInputs.length;
@@ -416,7 +417,7 @@ try {
     .flatMap((item) => item.content ?? []).map((part) => part.text ?? "").join("\n");
   assert.ok(developerText(modelInputs[beforeLargeResume]).includes(instructionMarker),
     "current developer context beyond the first chunk must reach the resumed model");
-  const runtimeKey = runtime.store.key("fixture", "runtime-smoke");
+  const runtimeKey = runtime.store.key(agent.key, usageChannel);
   const live = await runtime.transcript({ key: runtimeKey, ...runtime.store.read(runtimeKey) });
   assert.equal(live.turns.at(-1)?.status, "inProgress", "runtime metadata must restore accurate live status on isolated reads");
   assert.equal(runtime.jobs.size, 1, "reading Activity must leave execution alive");
@@ -499,7 +500,7 @@ try {
   assert.equal(latestDeveloper(modelInputs[beforeClear]).includes("Updated instructions"), false);
   system = `${usageIdentity}\nStandalone instructions fixture.`;
   const beforeOnce = modelInputs.length;
-  assert.deepEqual(await runtime.runOnce({ delivery: { agent: { key: "fixture" }, config: settings({ workspace: temporaryDirectory }) },
+  assert.deepEqual(await runtime.runOnce({ delivery: { agent, config: settings({ workspace: temporaryDirectory }) },
     key: "standalone-smoke", signal: AbortSignal.timeout(20_000), prompt: async () => "Standalone smoke fixture." }), { ok: true });
   assert.ok(JSON.stringify(modelInputs[beforeOnce].input).includes("Standalone context\\nStandalone smoke fixture."));
   assert.equal(turnStarts.at(-1).hasContext, false, "standalone must use only thread/start for developer instructions");
@@ -514,7 +515,29 @@ try {
   const afterNewSession = await usage(usageAgent, usageOptions());
   assert.deepEqual(afterNewSession.map(({ id }) => id), [thread.id],
     "usage must retain a cleared conversation and exclude the ephemeral standalone turn");
-  console.log("PASS: Usage reads real Codex token records and retains a cleared conversation while excluding ephemeral turns.");
+  rpc = await new CodexRpc(nativeSpawn).open();
+  await rpc.request("thread/archive", { threadId: thread.id });
+  await rpc.close();
+  let pages = 0;
+  const pagedUsage = createUsageReader({
+    spawn: nativeSpawn,
+    async readFilePage(path, start, end) {
+      assert.ok((await realpath(path)).startsWith((await realpath(temporaryDirectory)) + "/"));
+      pages++;
+      const handle = await open(path, "r");
+      try {
+        const { bytesRead, buffer } = await handle.read(Buffer.alloc(end - start), 0, end - start, start);
+        const { size } = await handle.stat();
+        return { bytes: buffer.subarray(0, bytesRead), size };
+      } finally { await handle.close(); }
+    },
+  });
+  const archived = await pagedUsage(usageAgent, usageOptions());
+  assert.deepEqual(archived.map(({ id }) => id), [thread.id]);
+  assert.ok(pages > 1, "the archived rollout must cross a page boundary");
+  assert.deepEqual(archived[0].observations, afterNewSession[0].observations);
+  assert.ok(!Object.hasOwn(archived[0], "title") && !Object.hasOwn(archived[0], "channelId"));
+  console.log("PASS: Usage retains cleared and archived conversations, reads page boundaries, and excludes ephemeral turns and unverified titles.");
 
   const contextAgent = { ...agent, key: "context-smoke" };
   const firstContext = "Context deduplication initial instructions.";

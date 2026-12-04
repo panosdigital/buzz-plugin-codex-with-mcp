@@ -24,7 +24,7 @@ const signal = () => new AbortController().signal;
 const missing = (path) => new Error(`${path}: No such file`);
 const deferred = () => Promise.withResolvers();
 
-function fixture(threads, rollouts, { list, read, open } = {}) {
+function fixture(threads, rollouts, { list, read, open, ownerReadable = () => true, savedSessions } = {}) {
   const calls = [], paths = [], processes = [];
   const host = {
     async spawn(id, { onStdout, onStderr }) {
@@ -46,7 +46,8 @@ function fixture(threads, rollouts, { list, read, open } = {}) {
             assert.equal(method, "thread/list");
             assert.deepEqual(params.modelProviders, []);
             assert.equal(params.useStateDbOnly, true);
-            const data = threads.filter((value) => value.parentThreadId === params.parentThreadId);
+            const data = threads.filter((value) => value.parentThreadId === params.parentThreadId &&
+              Boolean(value.archived) === params.archived);
             result = list ? await list(params, data, onStderr) : { data, nextCursor: null };
           }
           onStdout(JSON.stringify({ id, result }) + "\n");
@@ -63,7 +64,7 @@ function fixture(threads, rollouts, { list, read, open } = {}) {
       return new TextEncoder().encode(rollouts.get(path));
     },
   };
-  return { host, usage: createUsageReader(host), calls, paths, processes };
+  return { host, usage: createUsageReader(host, { ownerReadable, savedSessions }), calls, paths, processes };
 }
 
 test("saved Buzz conversations report per-request models, known counts and a revision of the snapshot", async () => {
@@ -82,7 +83,7 @@ test("saved Buzz conversations report per-request models, known counts and a rev
     message("user", wrap(`${context(agent.key, "Scope: dm\nSession scope: dm conversation\nChannel: dm")}\n` +
       `<buzz-event>\n{"kind":9,"content":"Exact event"}\n</buzz-event>`)),
     used({ output_tokens: 4 }, {}, start + 900));
-  const f = fixture([thread("cleared"), thread("newer")], new Map([
+  const f = fixture([thread("cleared", { archived: true }), thread("newer")], new Map([
     ["/cleared.jsonl", archivedBinding], ["/newer.jsonl", exact],
   ]));
   const sessions = await f.usage(agent, { since, signal: signal() });
@@ -123,18 +124,142 @@ test("ownership needs the exact developer pubkey and first Codex with MCP routin
   const rows = inputs.map((_, index) => thread(`thread-${index}`));
   const rollouts = new Map(rows.map(({ path }, index) => [path, inputs[index]]));
   const f = fixture(rows, rollouts);
-  const sessions = await f.usage(agent, { since, signal: signal() });
-  assert.deepEqual(sessions.map(({ id }) => id), ["thread-0"]);
-  assert.deepEqual(await f.usage({ ...agent, key: `${agent.pubkey}@other` }, { since, signal: signal() })
-    .then((result) => result.map(({ id }) => id)), ["thread-1"]);
-  assert.deepEqual(await f.usage({ ...agent, pubkey: "d".repeat(64) }, { since, signal: signal() }), []);
+  const memberships = [agent, { ...agent, key: `${agent.pubkey}@other` }, { ...agent, pubkey: "d".repeat(64) }];
+  const sessions = await Promise.all(memberships.map((member) => f.usage(member, { since, signal: signal() })));
+  assert.deepEqual(sessions.map((list) => list.map(({ id }) => id)), [["thread-0"], ["thread-1"], []]);
   assert.deepEqual(f.calls.filter(({ params }) => params?.parentThreadId).map(({ params }) => params.parentThreadId),
-    ["thread-0", "thread-1"]);
+    ["thread-0", "thread-0", "thread-1", "thread-1"]);
+  assert.equal(f.paths.length, rows.length);
+  assert.equal(f.processes.length, 1);
+});
+
+test("owner visibility is checked per read and hosts without the check receive counts only", async () => {
+  const main = thread("root");
+  let canRead = true;
+  const f = fixture([main], new Map([[main.path, root(used({ output_tokens: 5 }))]]), {
+    ownerReadable(key, channelId) {
+      assert.equal(key, agent.key);
+      assert.equal(channelId, "channel");
+      return canRead;
+    },
+  });
+  const [visible] = await f.usage(agent, { since, signal: signal() });
+  assert.equal(visible.title, "First request");
+  assert.equal(visible.root, rootId);
+  canRead = false;
+  const [hidden] = await f.usage(agent, { since, signal: signal() });
+  const { channelId, root: _, title, revision, ...counts } = visible;
+  assert.deepEqual(hidden, { ...counts, revision: createHash("sha256").update(JSON.stringify(counts)).digest("hex") });
+  const oldUsage = createUsageReader(f.host);
+  assert.deepEqual(await oldUsage(agent, { since, signal: signal() }), [hidden]);
+});
+
+test("legacy file limits preserve readable sessions and mark only verified oversized roots", async () => {
+  const growing = thread("growing");
+  const bound = thread("bound", { cwd: "/workspace" });
+  const foreign = thread("foreign", { cwd: "/other-workspace" });
+  const unknown = thread("unknown");
+  const readable = thread("readable");
+  const files = new Map([
+    [growing.path, root(used({ output_tokens: 25 }))],
+    [readable.path, root(used({ output_tokens: 5 }))],
+  ]);
+  let grown = false;
+  const f = fixture([growing, bound, foreign, unknown, readable], files, {
+    read(path) {
+      if (!files.has(path) || (grown && path === growing.path)) throw new Error(`${path} is larger than 50 MB`);
+    },
+    savedSessions(key) {
+      assert.equal(key, agent.key);
+      return [
+        { threadId: bound.id, cwd: bound.cwd, channelId: "bound-channel" },
+        { threadId: foreign.id, cwd: "/unmatched-workspace", channelId: "foreign-channel" },
+      ];
+    },
+  });
+  const options = () => ({ since, signal: signal() });
+  const before = await f.usage(agent, options());
+  assert.deepEqual(before.map(({ id }) => id), ["growing", "readable", "bound"]);
+  assert.match(before[2].gaps[0], /50 MB/);
+  assert.deepEqual(before[2].observations, []);
+  grown = true;
+  growing.updatedAt++;
+  const after = await f.usage(agent, options());
+  assert.deepEqual(after.map(({ id }) => id), ["growing", "readable", "bound"]);
+  assert.match(after[0].gaps[0], /50 MB/);
+  assert.deepEqual(after[0].observations, before[0].observations);
+  assert.deepEqual(after[1], before[1]);
+});
+
+test("paged rollout reads accept UTF-8 and JSONL records split between chunks", async () => {
+  const main = thread("root");
+  const bytes = new TextEncoder().encode(file(developer(), message("user", wrap(
+    `${context()}\n<buzz-event>\n{"kind":9,"content":"Sleep 💤"}\n</buzz-event>`)),
+  used({ output_tokens: 5 })));
+  const f = fixture([main], new Map());
+  let readBytes = 0;
+  f.host.readFilePage = async (path, start, end) => {
+    assert.equal(path, main.path);
+    assert.equal(start, readBytes);
+    assert.ok(end - start <= 4 * 1024 * 1024);
+    const chunk = bytes.subarray(start, Math.min(end, start + 1));
+    readBytes += chunk.length;
+    return { bytes: chunk, size: bytes.length };
+  };
+  const [session] = await f.usage(agent, { since, signal: signal() });
+  assert.equal(session.title, "Sleep 💤");
+  assert.deepEqual(session.observations[0].tokens, { output: 5 });
+  assert.deepEqual(session.gaps, []);
+  assert.deepEqual(f.paths, []);
+});
+
+test("paged hosts count records beyond the legacy 50 MB limit", async () => {
+  const main = thread("large");
+  const f = fixture([main], new Map());
+  const pageSize = 4 * 1024 * 1024;
+  const prefix = new TextEncoder().encode(root());
+  const suffix = new TextEncoder().encode(file(used({ output_tokens: 17 })));
+  const padding = new Uint8Array(pageSize).fill(32);
+  padding[padding.length - 1] = 10;
+  const first = padding.slice();
+  first.set(prefix);
+  const endOfPadding = pageSize * 13;
+  let offset = 0;
+  f.host.readFilePage = async (path, start, end) => {
+    assert.equal(path, main.path);
+    assert.equal(start, offset);
+    assert.ok(end - start <= pageSize);
+    const bytes = start === 0 ? first : start < endOfPadding ? padding : suffix;
+    offset += bytes.length;
+    return { bytes, size: endOfPadding + suffix.length };
+  };
+  const [session] = await f.usage(agent, { since, signal: signal() });
+  assert.ok(offset > 50 * 1024 * 1024);
+  assert.deepEqual(session.observations[0].tokens, { output: 17 });
+  assert.deepEqual(session.gaps, []);
+  assert.deepEqual(f.paths, []);
+});
+
+test("a truncated tail cannot replace an earlier complete session", async () => {
+  const main = thread("root");
+  const first = used({ output_tokens: 5 });
+  const last = used({ output_tokens: 20 }, { response_id: "r2" });
+  const files = new Map([[main.path, root(first, last)]]);
+  const f = fixture([main], files);
+  const options = () => ({ since, signal: signal() });
+  const [before] = await f.usage(agent, options());
+  files.set(main.path, root(first) + last.slice(0, -3));
+  main.updatedAt++;
+  const [after] = await f.usage(agent, options());
+  assert.equal(before.observations.length, 2);
+  assert.equal(after.observations.length, 1);
+  assert.deepEqual(before.gaps, []);
+  assert.deepEqual(after.gaps, ["A rollout ended with an incomplete record"]);
 });
 
 test("subagent trees are paginated, never double-counted, and report missing files and finished bad lines", async () => {
   const child = thread("child", { parentThreadId: "root" });
-  const grandchild = thread("grandchild", { parentThreadId: "child" });
+  const grandchild = thread("grandchild", { parentThreadId: "child", archived: true });
   const vanished = thread("vanished", { parentThreadId: "root" });
   const unrelated = thread("unrelated", { parentThreadId: "foreign-thread" });
   const main = thread("root");
@@ -145,9 +270,9 @@ test("subagent trees are paginated, never double-counted, and report missing fil
       used({ output_tokens: 2 }, { response_id: "child-response", thread_id: "child" }))],
     [grandchild.path, file(used({ output_tokens: 3 }, { response_id: "grandchild-response" }, start + 900))],
   ]), { list(params) {
+    if (params.archived) return { data: params.parentThreadId === "child" ? [grandchild] : [], nextCursor: null };
     if (params.parentThreadId === "root" && !params.cursor) return { data: [child], nextCursor: "child-page" };
     if (params.parentThreadId === "root") return { data: [vanished, unrelated], nextCursor: null };
-    if (params.parentThreadId === "child") return { data: [grandchild], nextCursor: null };
     if (params.parentThreadId) return { data: [], nextCursor: null };
     return { data: [main, child, old], nextCursor: "old-page" };
   } });
@@ -157,6 +282,7 @@ test("subagent trees are paginated, never double-counted, and report missing fil
   assert.deepEqual(session.observations.map(({ tokens }) => tokens.output), [1, 2, 3]);
   assert.deepEqual(session.gaps, [
     "A subagent’s parent could not be verified", "A subagent’s rollout is unavailable", "1 rollout line unreadable",
+    "A rollout ended with an incomplete record",
   ]);
   assert.deepEqual(f.paths, [main.path, child.path, grandchild.path, vanished.path]);
   assert.ok(f.calls.find(({ params }) => params?.parentThreadId === "root").params.sourceKinds.includes("subAgentThreadSpawn"));
@@ -210,7 +336,8 @@ test("all agents share the four-file limit and abort keeps outstanding reads in 
   } finally { release.resolve(); }
   assert.deepEqual(await pending, []);
   assert.equal(peak, 4);
-  assert.equal(f.paths.length, 14);
+  assert.equal(f.paths.length, 10);
+  assert.equal(f.processes.length, 1);
 });
 
 test("abort during process acquisition reaps the late process", { timeout: 2000 }, async () => {
@@ -226,13 +353,18 @@ test("abort during process acquisition reaps the late process", { timeout: 2000 
   assert.deepEqual(f.calls, []);
 });
 
-test("abort during listing closes the app-server without reading files", { timeout: 2000 }, async () => {
-  const listing = deferred(), release = deferred(), controller = new AbortController();
+test("listing keeps the app-server until every waiting reader aborts", { timeout: 2000 }, async () => {
+  const listing = deferred(), release = deferred();
+  const first = new AbortController(), second = new AbortController();
   const f = fixture([], new Map(), { list: () => { listing.resolve(); return release.promise; } });
-  const pending = f.usage(agent, { since, signal: controller.signal });
+  const pending = f.usage(agent, { since, signal: first.signal });
+  const other = f.usage({ ...agent, key: "another-membership" }, { since, signal: second.signal });
   await listing.promise;
-  controller.abort();
+  first.abort();
   await assert.rejects(pending, { name: "AbortError" });
+  assert.equal(f.processes[0].ended, false);
+  second.abort();
+  await assert.rejects(other, { name: "AbortError" });
   await f.processes[0].exited;
   release.resolve({ data: [], nextCursor: null });
   assert.equal(f.processes[0].ended, true);
