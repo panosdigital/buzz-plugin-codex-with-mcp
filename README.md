@@ -10,6 +10,7 @@ A **panosdigital** plugin that runs local [Codex](https://github.com/openai/code
 - Set thinking effort from Buzz’s composer without changing the agent’s saved settings.
 - Keep separate conversations per thread or per channel, with saved session bindings.
 - Open live and saved transcripts from an agent's activity bubble, with expandable tool details and code formatting.
+- See token usage for saved local conversations and their subagents in Buzz's Usage dashboard.
 - Use Stop and New session controls, with explicit execution-access settings.
 - Sync model, reasoning effort and conversation scope through Buzz; instructions use Buzz's separate instructions artifact.
 
@@ -78,7 +79,8 @@ The plugin stores session IDs, workspace, prompt cursor and optional conversatio
 
 ## Limitations and troubleshooting
 
-- Protected agents, execution targets, voice, Compact and usage reporting are not implemented.
+- Protected agents, execution targets, voice and Compact are unsupported.
+- Usage reads local Codex rollouts for indexed conversations with verifiable Buzz membership and Codex with MCP prompt framing. Conversations cleared with **New session** can still appear while Codex retains their history. Standalone Attention turns are ephemeral and have no saved usage history. Token fields omitted by Codex stay unknown, and rollouts beyond Buzz's 50 MB file limit cannot be read.
 - Each provider uses separate sessions. When switching types, supported destinations carry over instructions and custom workspace paths. Codex with MCP and the bundled Codex and Claude types share the `~/.buzz` default. Review the new provider's settings.
 - With Codex 0.172.0 or later, follow-ups can reuse the loaded Codex thread, its external MCP sessions, and the Buzz bridge for up to five minutes after completion. The bridge checks each Buzz tool call against the active thread and turn's App Server event. This also works with threads saved before this update. Earlier Codex versions reopen the thread with a fresh Buzz bridge each turn.
 - The plugin keeps up to two idle processes across its agents and conversations. When both slots are occupied, it evicts the least recently used idle entry. That slot stays reserved until its process and bridge close. A newly completed conversation can use any slot that opens before its own reuse deadline. A follow-up to an evicted conversation resumes its saved thread. Processes are eligible for reuse for at most ten minutes from startup because Codex can cache account state. Changes in Buzz's tool catalog, account status reported by Codex, effective Codex config, execution access, or model and effort reopen the saved thread in a fresh process. Changing workspace requires New session. Run utilities that need to stay available independently of Codex under a separate service manager.
@@ -98,7 +100,7 @@ node --test
 node scripts/smoke.mjs
 ```
 
-The complete test suite uses Node's built-in runner. The integration check starts Codex with local MCP fixtures and a local model stub. It covers reads, publishing, approval restrictions, warm stdio and HTTP MCP reuse, MCP config changes, context updates, execution access, and live and saved transcript reads.
+The complete test suite uses Node's built-in runner. The integration check starts Codex with local MCP fixtures and a local model stub. It covers reads, publishing, approval restrictions, warm stdio and HTTP MCP reuse, MCP config changes, context updates, execution access, live and saved transcript reads, and usage reporting from an actual saved rollout.
 
 ## License and disclaimer
 
