@@ -1,5 +1,7 @@
 # Codex with MCP for Buzz
 
+<p><img src="icon.png" alt="Codex with MCP" width="96" height="96" /></p>
+
 A **panosdigital** plugin that runs local [Codex](https://github.com/openai/codex) agents in [Buzz](https://buzz.xyz) with the MCP servers already configured for Codex.
 
 ## Features
