@@ -19,7 +19,7 @@ class MemoryStorage {
 }
 
 // Exercise the registered view contract without adding a browser dependency.
-function settingsView(f, Transcript) {
+function settingsView(f, ui) {
   let registered, cursor = 0;
   const state = [], effects = [], cleanups = [];
   const react = {
@@ -37,7 +37,7 @@ function settingsView(f, Transcript) {
   const before = globalThis.localStorage;
   globalThis.localStorage = f.storage;
   try {
-    apply({ react, host: f.host, agents: { ...f.agents, ...(Transcript && { ui: { Transcript } }),
+    apply({ react, host: f.host, agents: { ...f.agents, ui,
       register: (value) => { registered = value; } },
       effect: (effect) => { cleanups.push(effect()); } });
   } finally {
@@ -46,11 +46,15 @@ function settingsView(f, Transcript) {
   }
   const expand = (node) => {
     if (!node || typeof node !== "object") return node;
-    if (typeof node.type === "function") return expand(node.type(node.props));
+    if (typeof node.type === "function") {
+      const props = node.children.length ? { ...node.props, children: node.children } : node.props;
+      return expand(node.type(props));
+    }
     return { ...node, children: node.children.map(expand) };
   };
   const all = (node) => !node || typeof node !== "object" ? [] : [node, ...node.children.flatMap(all)];
   return {
+    react,
     tab: registered.tabs.find((tab) => tab.role === "settings"),
     render(props, create = false) {
       cursor = 0; effects.length = 0;
@@ -62,6 +66,7 @@ function settingsView(f, Transcript) {
     },
     remount(props) { state.length = 0; return this.render(props); },
     retire(key) { return registered.retire(key); },
+    control: (agent, place, action) => registered.sessionControls.run(agent, place, action),
     models: (agent) => registered.models(agent),
     run: (delivery) => registered.run(delivery),
     runOnce: (turn) => registered.runOnce(turn),
@@ -1873,6 +1878,221 @@ test("transcript discovery stays within one agent and prefers the opened thread 
 
 const transcriptPanel = (props) => ({ type: "host-transcript", props, children: [] });
 
+function pickerView(f, overrides = {}) {
+  const backCalls = [];
+  let elements;
+  const view = settingsView(f, {
+    Transcript: transcriptPanel,
+    Subview: ({ children, ...props }) => view.react.createElement("host-subview", props, ...children),
+    useOpenTranscript(conversation, _title, request, close) {
+      const place = JSON.stringify([conversation?.channelId, conversation?.rootId]);
+      const [shown, setShown] = view.react.useState();
+      const offered = view.react.useRef();
+      let active = shown?.place === place ? shown : undefined;
+      const fresh = request && offered.current !== request.opening;
+      if (fresh) {
+        offered.current = request.opening;
+        if (request.initial) {
+          active = { place, row: request.initial, initial: true };
+          setShown(active);
+        }
+      }
+      view.react.useEffect(() => { if (fresh) request.done(); });
+      return {
+        open: active?.row,
+        show: (row) => setShown({ place, row }),
+        back: (options) => {
+          backCalls.push(options);
+          if (active?.initial && close && !options?.keepOwner) close();
+          else setShown(undefined);
+        },
+      };
+    },
+    ...overrides,
+  });
+  return {
+    ...view, backCalls,
+    render(props = {}) {
+      elements = view.all(view.activity({ agent: f.delivery().agent, ...props }));
+      return elements;
+    },
+    subview: () => elements.find(({ type }) => type === "host-subview")?.props,
+    panel: () => elements.find(({ type }) => type === "host-transcript")?.props,
+    open(title) {
+      const button = elements.find(({ props }) => props["aria-label"] === `View transcript: ${title}`);
+      assert.ok(button, `Missing View transcript button for ${title}`);
+      button.props.onClick();
+    },
+  };
+}
+
+const pickerTitles = (view, section) => view.all(section).filter(({ type }) => type === "button")
+  .map(({ props }) => props["aria-label"]);
+const pickerNames = (elements) => elements.filter(({ props }) => props.className === "text-label-sm" && props.title)
+  .map(({ children }) => children[0]);
+
+test("native Activity groups the current thread and recent conversations and opens a transcript with Back", async (t) => {
+  const f = fixture({ turnPages: [{ data: [{ id: "turn", status: "completed" }] }] });
+  const view = pickerView(f);
+  t.after(() => view.dispose());
+  const { store } = f.runtime;
+  const now = new Date();
+  const at = now.getTime();
+  const clock = now.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  store.write(store.key("agent", "release/abcdefghijk"), { threadId: "thread-session", cwd: "/workspace", label: "#Release", at });
+  store.write(store.key("agent", "release/otherroot"), { threadId: "other-thread", cwd: "/workspace", label: "#Release", at: at - 1 });
+  store.write(store.key("agent", "11223344-channel"), { threadId: "recent-session", cwd: "/workspace" });
+  store.write(store.key("other-agent", "private"), { threadId: "private-session", cwd: "/workspace" });
+  const openConversation = () => {};
+  let offers = 0;
+  const props = { conversation: { channelId: "release", rootId: "abcdefghijk" }, openConversation };
+  const elements = view.render(props);
+  assert.equal(elements.some(({ type }) => type === "select"), false);
+  assert.deepEqual(elements.filter(({ type }) => type === "h3").map(({ children }) => children[0]),
+    ["This thread", "Recent conversations"]);
+  const [current, recent] = elements.filter(({ type }) => type === "section");
+  assert.deepEqual(pickerTitles(view, current), ["View transcript: #Release · Thread abcdefgh"]);
+  assert.deepEqual(pickerTitles(view, recent), ["View transcript: #Release · Thread otherroo", "View transcript: 11223344 · Channel"]);
+  assert.ok(view.all(current).some(({ children }) => children.includes(`Last active ${clock}`)));
+  assert.ok(view.all(recent).some(({ children }) => children.includes("Channel · Idle")));
+  assert.equal(view.subview(), undefined);
+
+  view.open("11223344 · Channel");
+  view.render(props);
+  assert.equal(view.subview().title, "11223344 · Channel");
+  assert.equal(view.subview().backLabel, "Back to profile");
+  assert.equal(view.panel().openConversation, openConversation);
+  assert.match(view.panel().readKey, /recent-session$/);
+  assert.equal((await view.panel().read(new AbortController().signal)).turns[0].sessionId, "recent-session");
+  assert.match(view.panel().notes({ more: true }).children[0], /Earlier turns remain in Codex’s session history/);
+  view.subview().onBack();
+  view.render(props);
+  assert.equal(view.subview(), undefined);
+
+  let closed = 0;
+  view.render({ ...props, initialTranscript: { opening: 1, done: () => { offers++; } }, close: () => { closed++; } });
+  view.runEffects();
+  assert.equal(offers, 1);
+  assert.equal(view.subview().title, "#Release · Thread abcdefgh");
+  view.subview().onBack();
+  assert.equal(closed, 1);
+});
+
+test("native Activity shows both matching scopes on an ambiguous opening and steps back while retaining the profile", (t) => {
+  const f = fixture(), view = pickerView(f);
+  t.after(() => view.dispose());
+  const { store } = f.runtime;
+  const saved = { threadId: "channel-session", cwd: "/workspace", label: "#Release" };
+  const threadKey = store.key("agent", "release/abcdefghijk");
+  const thread = { ...saved, threadId: "thread-session" };
+  store.write(store.key("agent", "release"), saved);
+  store.write(threadKey, thread);
+  let offers = 0, closed = 0;
+  const props = { conversation: { channelId: "release", rootId: "abcdefghijk" }, close: () => { closed++; } };
+  const request = (opening) => ({ ...props, initialTranscript: { opening, done: () => { offers++; } } });
+  const elements = view.render(request(1));
+  view.runEffects();
+  assert.equal(offers, 1);
+  assert.equal(view.subview(), undefined);
+  const current = elements.find(({ type }) => type === "section");
+  assert.deepEqual(pickerTitles(view, current), ["View transcript: #Release · Channel", "View transcript: #Release · Thread abcdefgh"]);
+  assert.ok(view.all(current).some(({ children }) => children.includes("Thread abcdefgh · Idle")));
+
+  store.remove(threadKey);
+  view.render(request(2));
+  view.runEffects();
+  assert.match(view.panel().readKey, /channel-session$/);
+  store.write(threadKey, thread);
+  view.render(request(3));
+  assert.equal(view.subview(), undefined);
+  view.runEffects();
+  assert.equal(offers, 3);
+  assert.deepEqual(view.backCalls, [{ keepOwner: true }]);
+  view.render(props);
+  assert.equal(view.subview(), undefined);
+  assert.equal(closed, 0);
+  view.open("#Release · Thread abcdefgh");
+  view.render(props);
+  assert.match(view.panel().readKey, /thread-session$/);
+});
+
+test("native Activity disambiguates multiple DMs and updates an open transcript title from its saved row", (t) => {
+  const f = fixture(), view = pickerView(f);
+  t.after(() => view.dispose());
+  const { store } = f.runtime;
+  const saved = { threadId: "first-dm", cwd: "/workspace", label: "DM" };
+  const key = store.key("agent", "aabbccdd-dm");
+  store.write(key, saved);
+  const profile = view.render();
+  assert.deepEqual(profile.filter(({ type }) => type === "h3").map(({ children }) => children[0]), ["Recent conversations"]);
+  assert.deepEqual(pickerNames(profile), ["DM"]);
+  const props = { conversation: { channelId: "aabbccdd-dm", rootId: "unmatched-thread" } };
+  assert.ok(view.render(props).some(({ type, children }) => type === "h3" && children.includes("This channel")));
+  view.open("DM · Channel · aabbccdd");
+  view.render(props);
+  assert.equal(view.subview().title, "DM · Channel · aabbccdd");
+  const { readKey } = view.panel();
+  store.write(store.key("agent", "eeff0011-dm"), { ...saved, threadId: "second-dm" });
+  assert.deepEqual(pickerNames(view.render(props)), ["DM · aabbccdd", "DM · eeff0011"]);
+  store.write(key, { ...saved, label: "New name" });
+  assert.deepEqual(pickerNames(view.render(props)), ["New name", "DM"]);
+  assert.equal(view.subview().title, "New name · Channel");
+  assert.equal(view.panel().readKey, readKey);
+});
+
+test("native Activity reports corrupt and cleared sessions and hides protected-agent transcripts", async (t) => {
+  const f = fixture(), view = pickerView(f);
+  t.after(() => view.dispose());
+  const agent = f.delivery().agent;
+  const { store } = f.runtime;
+  const key = store.key(agent.key, "broken-session");
+  f.storage.setItem(key, "invalid JSON");
+  const conversation = { channelId: "broken-session" };
+  const props = { agent, conversation };
+  view.render(props);
+  view.open("broken-s · Channel");
+  view.render(props);
+  assert.match(view.panel().readKey, /invalid$/);
+  await assert.rejects(view.panel().read(new AbortController().signal), /Saved session is invalid\. Use New session to reset it\./);
+
+  await view.control(agent, conversation, "new");
+  const cleared = view.render(props);
+  assert.equal(f.storage.getItem(key), null);
+  assert.equal(view.subview().title, "broken-s · Channel");
+  assert.equal(view.panel(), undefined);
+  assert.ok(cleared.some(({ props, children }) => props.role === "status" && children.includes("This Codex session is no longer saved.")));
+  assert.ok(cleared.some(({ children }) => typeof children[0] === "string" &&
+    children[0].startsWith("No Codex session is saved for this conversation yet.")));
+
+  store.write(key, { threadId: "private-session", cwd: "/workspace" });
+  const protectedElements = view.render({ ...props, agent: { ...agent, protection: {} } });
+  assert.ok(protectedElements.some(({ children }) => children.includes("This plugin cannot read protected-agent transcripts.")));
+  assert.equal(view.subview(), undefined);
+  assert.equal(view.panel(), undefined);
+  assert.equal(protectedElements.some(({ type }) => type === "button"), false);
+  assert.equal(f.processes.length, 0);
+});
+
+for (const missing of ["Subview", "useOpenTranscript", "Transcript"]) {
+  test(`Activity keeps the conversation dropdown when the host omits ${missing}`, (t) => {
+    const f = fixture(), view = pickerView(f, { [missing]: undefined });
+    t.after(() => view.dispose());
+    const { store } = f.runtime;
+    store.write(store.key("agent", "channel"), { threadId: "saved-session", cwd: "/workspace" });
+    const openConversation = () => {};
+    const elements = view.render({ openConversation });
+    assert.ok(elements.some(({ type, props }) => type === "select" && props["aria-label"] === "Transcript conversation"));
+    assert.equal(view.subview(), undefined);
+    if (missing === "Transcript") {
+      assert.equal(view.panel(), undefined);
+      assert.ok(elements.some(({ props }) => props["aria-label"] === "Refresh transcript"));
+    } else {
+      assert.match(view.panel().readKey, /saved-session$/);
+      assert.equal(view.panel().openConversation, openConversation);
+    }
+  });
+}
+
 test("Activity uses the host viewer for saved sessions and maps focus, timing and posted replies", async (t) => {
   const eventId = "a".repeat(64), author = "b".repeat(64), root = "c".repeat(64);
   const sent = "d".repeat(64), steer = "e".repeat(64), earlier = "f".repeat(64);
@@ -1909,7 +2129,7 @@ Request: "Show the result"
       { item: { id: "answer", type: "agentMessage", text: "Local response" } },
     ] }],
   } });
-  const view = settingsView(f, transcriptPanel);
+  const view = settingsView(f, { Transcript: transcriptPanel });
   t.after(() => view.dispose());
   const { store } = f.runtime;
   store.write(store.key("agent", "channel"), { threadId: "channel-session", cwd: "/workspace" });
@@ -1988,15 +2208,20 @@ test("Activity refreshes the host transcript during work by reading only the hel
       status: completed ? "completed" : "inProgress", aggregatedOutput: completed ? "/workspace" : "",
       durationMs: completed ? 50 : null }, startedAtMs: 100 }] }),
   } });
-  const view = settingsView(f, transcriptPanel);
+  const view = pickerView(f);
   t.after(() => view.dispose());
   const accepted = deferred();
   let activity;
   const delivery = f.delivery({ acknowledged: accepted.resolve, workingUntil: (promise) => { activity = promise; } });
   await view.run(delivery);
   await accepted.promise;
-  const panel = () => view.all(view.activity({ agent: delivery.agent }))
-    .find(({ type }) => type === "host-transcript").props;
+  const panel = () => {
+    view.render({ agent: delivery.agent, conversation: { channelId: "channel" } });
+    return view.panel();
+  };
+  const elements = view.render({ agent: delivery.agent, conversation: { channelId: "channel" } });
+  assert.ok(elements.some(({ children }) => typeof children[0] === "string" && children[0].startsWith("Working · Last active ")));
+  view.open("channel · Channel");
   const signal = new AbortController().signal;
   const live = panel(), { turns } = await live.read(signal);
   const [untimed, withStart, withEnd, current] = turns;

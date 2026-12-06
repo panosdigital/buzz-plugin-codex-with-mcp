@@ -1895,8 +1895,9 @@ export class SettingsDraft {
   }
 }
 
-function components(React, host, runtime, Transcript) {
+function components(React, host, runtime, ui) {
   const h = React.createElement;
+  const { Transcript, Subview, useOpenTranscript } = ui ?? {};
   // The host remounts the editor between Identity and Settings. Keep drafts
   // and in-flight saves in memory for this plugin lifetime, isolated by agent.
   const drafts = new Map();
@@ -2072,8 +2073,11 @@ function components(React, host, runtime, Transcript) {
   }
   const paragraph = (content, props = {}) => h("p", { className: "buzz-field-description", style: { margin: 0 }, ...props }, content);
   const moreTurns = () => paragraph(`Showing the latest ${TRANSCRIPT_TURNS} turns. Earlier turns remain in Codex’s session history.`);
+  const noSession = "No Codex session is saved for this conversation yet. Send the agent a message to start one.";
+  const protectedActivity = () => paragraph("This plugin cannot read protected-agent transcripts.");
+  const transcriptReadKey = (session) => `${session.key}/${session.threadId ?? "invalid"}`;
 
-  function HostTranscript({ agent, selected, readKey, working }) {
+  function HostTranscript({ agent, selected, readKey, working, openConversation }) {
     const previous = React.useRef([]);
     const read = async (signal, held) => {
       if (selected.problem) throw new Error(selected.problem);
@@ -2084,7 +2088,7 @@ function components(React, host, runtime, Transcript) {
       previous.current = held ? [...held.slice(0, -1), ...turns] : turns;
       return { turns, more: history.more };
     };
-    return h(Transcript, { agent, working, readKey, read,
+    return h(Transcript, { agent, working, readKey, read, openConversation,
       readLatest: async (signal, held) => (await read(signal, held))?.turns,
       reading: "Reading the Codex transcript…",
       failed: "Could not read the Codex transcript",
@@ -2092,15 +2096,112 @@ function components(React, host, runtime, Transcript) {
       notes: (data) => data.more ? moreTurns() : undefined });
   }
 
-  function Activity({ agent, conversation, initialTranscript }) {
-    const conversationId = React.useId();
+  function useSessionRows(agent) {
     const [, setRevision] = React.useState(0);
+    React.useEffect(() => runtime.subscribe(() => setRevision((value) => value + 1)), []);
+    return agent.protection ? [] : runtime.store.list(agent.key);
+  }
+
+  const stack = { display: "grid", minWidth: 0 };
+  const conversationName = ({ channelId, label }) => label || channelId.slice(0, 8);
+  const conversationScope = ({ root }) => root ? `Thread ${root.slice(0, 8)}` : "Channel";
+  const dmId = ({ label, channelId }) => label === "DM" ? channelId.slice(0, 8) : undefined;
+  const transcriptTitle = (session) => [
+    conversationName(session), conversationScope(session), dmId(session),
+  ].filter(Boolean).join(" · ");
+
+  function lastActive(at) {
+    if (!at) return;
+    const time = new Date(at);
+    if (!Number.isFinite(time.getTime())) return;
+    const now = new Date();
+    const clock = time.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+    if (time.toDateString() === now.toDateString()) return clock;
+    const date = time.toLocaleDateString(undefined, {
+      weekday: "short", day: "numeric", month: "short",
+      ...(time.getFullYear() !== now.getFullYear() && { year: "numeric" }),
+    });
+    return `${date} at ${clock}`;
+  }
+
+  function ConversationSection({ id, title, rows, current, identifyDms, onView }) {
+    return h("section", { "aria-labelledby": id, style: { ...stack, gap: "var(--space-2)" } },
+      h("div", { className: "buzz-content-header", "data-inline": true, style: { marginBlockEnd: 0 } },
+        h("div", { className: "buzz-content-header-copy" },
+          h("h3", { id, className: "buzz-content-header-title" }, title))),
+      h("div", { className: "buzz-settings-group", "data-layout": "form" },
+        rows.length ? h("ul", { style: {
+          ...stack, gap: "var(--space-4)", margin: 0, padding: 0, listStyle: "none",
+        } }, rows.map((session, index) => {
+          const shortId = identifyDms ? dmId(session) : undefined;
+          const name = [conversationName(session), shortId].filter(Boolean).join(" · ");
+          const time = lastActive(session.at);
+          const scope = !current || rows.length > 1 ? conversationScope(session) : undefined;
+          const status = session.working ? "Working" : !current || !time ? "Idle" : undefined;
+          const detail = [scope, status, time && (current ? `Last active ${time}` : time)].filter(Boolean).join(" · ");
+          const title = transcriptTitle(session);
+          return h("li", { key: session.key, style: {
+            display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--space-3)", minWidth: 0,
+            ...(index > 0 && { borderBlockStart: "1px solid var(--border-standard)", paddingBlockStart: "var(--space-4)" }),
+          } },
+          h("div", { style: { flex: "1 1 12rem", minWidth: 0 } },
+            h("div", { className: "text-label-sm", title,
+              style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+            }, name),
+            h("p", { className: "text-body-sm text-subtle", style: { margin: 0 } }, detail)),
+          h("button", { type: "button", className: "buzz-button", "data-variant": "subtle", "data-size": "sm",
+            "aria-label": `View transcript: ${title}`, onClick: () => onView(session),
+          }, "View transcript"));
+        })) : h("p", { className: "text-body-sm text-subtle", style: { margin: 0 } },
+          current ? noSession : "No other conversations saved in this app yet.")));
+  }
+
+  function ConversationPicker({ agent, conversation, initialTranscript, openConversation, close }) {
+    const id = React.useId();
+    const sessions = useSessionRows(agent).map((session) => ({
+      ...session, working: runtime.state(agent, session) === "active",
+    }));
+    const current = conversation ? sessions.filter((session) =>
+      session.channelId === conversation.channelId && (!session.root || session.root === conversation.rootId)) : [];
+    const recent = sessions.filter((session) => !current.includes(session));
+    const identifyDms = sessions.filter(({ label }) => label === "DM").length > 1;
+    const initial = current.length === 1 ? current[0] : undefined;
+    const { open, show, back } = useOpenTranscript(conversation, transcriptTitle,
+      initialTranscript && { ...initialTranscript, initial }, close);
+    const choose = current.length > 1 && Boolean(initialTranscript);
+    React.useEffect(() => {
+      // A new ambiguous opening should show both choices and retain the profile.
+      if (choose && open) back({ keepOwner: true });
+    }, [choose, initialTranscript?.opening]);
+
+    if (agent.protection) return protectedActivity();
+    const selected = open && sessions.find(({ key }) => key === open.key);
+    const thread = initial ? initial.root : conversation?.rootId;
+    const readKey = selected && transcriptReadKey(selected);
+    return h("div", { "data-buzz-ui": "", style: { ...stack, gap: "var(--space-6)" } },
+      conversation && h(ConversationSection, {
+        id: id + "-current", title: thread ? "This thread" : "This channel", rows: current, current: true, identifyDms, onView: show,
+      }),
+      h(ConversationSection, { id: id + "-recent", title: "Recent conversations", rows: recent, identifyDms, onView: show }),
+      open && !choose && h(Subview, { title: transcriptTitle(selected ?? open), backLabel: "Back to profile", onBack: back },
+        selected ? h(HostTranscript, { key: readKey, agent, selected, readKey, working: selected.working, openConversation })
+          : paragraph("This Codex session is no longer saved.", { role: "status" })));
+  }
+
+  function Activity(props) {
+    return Transcript && Subview && typeof useOpenTranscript === "function"
+      ? h(ConversationPicker, { ...props, key: props.agent.key })
+      : h(DropdownActivity, props);
+  }
+
+  function DropdownActivity({ agent, conversation, initialTranscript, openConversation }) {
+    const conversationId = React.useId();
+    const rows = useSessionRows(agent);
     const [choice, setChoice] = React.useState();
     const [refresh, setRefresh] = React.useState(0);
     const [read, setRead] = React.useState();
     const opening = React.useRef();
     if (initialTranscript) opening.current = initialTranscript.opening;
-    React.useEffect(() => runtime.subscribe(() => setRevision((value) => value + 1)), []);
     React.useEffect(() => {
       if (Transcript || agent.protection) return;
       const visible = () => { if (!document.hidden) setRefresh((value) => value + 1); };
@@ -2108,11 +2209,10 @@ function components(React, host, runtime, Transcript) {
       return () => globalThis.document?.removeEventListener("visibilitychange", visible);
     }, [!!agent.protection]);
     const context = `${agent.key}/${conversation?.channelId ?? ""}/${conversation?.rootId ?? ""}`;
-    const rows = agent.protection ? [] : runtime.store.list(agent.key);
     const here = openedSession(rows, conversation);
     const selected = choice?.context === context && choice.opening === opening.current
       ? rows.find((row) => row.key === choice.key) : here;
-    const readKey = selected ? `${selected.key}/${selected.threadId ?? "invalid"}` : "";
+    const readKey = selected ? transcriptReadKey(selected) : "";
     const working = !!selected && runtime.state(agent, selected) === "active";
     React.useEffect(() => { initialTranscript?.done(); }, [context, initialTranscript?.opening]);
     React.useEffect(() => {
@@ -2139,7 +2239,7 @@ function components(React, host, runtime, Transcript) {
     }, [readKey, working, refresh, !!agent.protection]);
     const shown = read?.key === readKey ? read : undefined;
     const status = (value) => ({ inProgress: "Working", completed: "Completed", interrupted: "Stopped", failed: "Failed" })[value] || value;
-    if (agent.protection) return paragraph("This plugin cannot read protected-agent transcripts.");
+    if (agent.protection) return protectedActivity();
     return h("div", { "data-buzz-ui": "", style: { display: "grid", minWidth: 0, gap: "var(--space-6)" } },
       h("div", { className: "buzz-field" },
         h("label", { htmlFor: conversationId, className: "buzz-field-label" }, "Conversation"),
@@ -2159,8 +2259,8 @@ function components(React, host, runtime, Transcript) {
           h("path", { d: "m6 9 6 6 6-6", strokeLinecap: "round", strokeLinejoin: "round" }))),
         !Transcript && button("Refresh", { "aria-label": "Refresh transcript", "data-variant": "outline", disabled: !selected || shown?.busy,
           onClick: () => setRefresh((value) => value + 1) }))),
-      !selected && paragraph("No Codex session is saved for this conversation yet. Send the agent a message to start one.", { role: "status" }),
-      Transcript && selected && h(HostTranscript, { key: readKey, agent, selected, readKey, working }),
+      !selected && paragraph(noSession, { role: "status" }),
+      Transcript && selected && h(HostTranscript, { key: readKey, agent, selected, readKey, working, openConversation }),
       !Transcript && selected && !shown?.data && !shown?.error && paragraph("Reading the Codex transcript…", { role: "status" }),
       shown?.error && paragraph(shown.error, { role: "alert", className: "buzz-field-error" }),
       !Transcript && selected && paragraph(working ? "Working · Transcript updates automatically." : "Saved Codex transcript", { role: "status" }),
@@ -2204,7 +2304,7 @@ export function apply(ctx) {
       !ctx.host?.spawn || !ctx.host?.serveMcp || !ctx.host?.resolveDirectory || !ctx.host?.readFile)
     throw new Error("Codex with MCP requires the Buzz 1.x desktop plugin API and approved process, MCP and file access. Buzz 0.5 is unsupported.");
   const runtime = new CodexMcpRuntime(ctx.host, kit, globalThis.localStorage);
-  const { Create, Settings, Activity, HarnessIcon, clearDraft } = components(ctx.react, ctx.host, runtime, ctx.agents.ui?.Transcript);
+  const { Create, Settings, Activity, HarnessIcon, clearDraft } = components(ctx.react, ctx.host, runtime, ctx.agents.ui);
   ctx.agents.register({
     id: "codex-mcp",
     title: "Codex with MCP",
