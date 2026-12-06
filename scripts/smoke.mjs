@@ -2,11 +2,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, realpath, writeFile, rm, access } from "node:fs/promises";
+import { mkdtemp, open, readFile, realpath, writeFile, rm, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CodexRpc, CodexMcpRuntime, BRIDGE_NAME, settings, threadParams, turnParams, readModelCatalog, readTranscript, cleanTerminals } from "../plugin.js";
+import { CodexRpc, CodexMcpRuntime, BRIDGE_NAME, settings, threadParams, turnParams, readModelCatalog,
+  readTranscript, cleanTerminals, createUsageReader } from "../plugin.js";
 import { answer } from "./mcp-fixture.mjs";
 
 const temporaryDirectory = await mkdtemp(join(tmpdir(), "buzz-codex-mcp-smoke-"));
@@ -14,6 +15,12 @@ const fixturePath = fileURLToPath(new URL("./mcp-fixture.mjs", import.meta.url))
 const disabledMarker = join(temporaryDirectory, "disabled-started");
 const writeMarker = join(temporaryDirectory, "write-executed");
 const startMarker = join(temporaryDirectory, "stdio-started");
+const usagePubkey = "a".repeat(64);
+const usageIdentity = `You are Smoke agent (pubkey ${usagePubkey}).`;
+const usageChannel = "runtime-smoke";
+const firstRequest = "Run the local approval fixture.";
+const usagePrompt = ["<context>", "Scope: channel", "Session scope: channel", `Channel: ${usageChannel}`, `Agent: ${usagePubkey}`,
+  "</context>", "", "<buzz-event>", JSON.stringify({ kind: 9, content: firstRequest }), "</buzz-event>"].join("\n");
 const published = [], modelInputs = [], turnStarts = [];
 let bridgeReads = 0;
 let token = "local-smoke-token";
@@ -92,7 +99,7 @@ const server = createServer(async (request, response) => {
       ["response.output_item.added", { output_index: 0, item }],
       ["response.output_item.done", { output_index: 0, item }],
       ["response.completed", { response: { id: `r${step}`, object: "response", status: "completed", output: [item],
-        usage: { input_tokens: 10, output_tokens: 10, total_tokens: 20 } } }],
+        usage: { input_tokens: 10, input_tokens_details: { cached_tokens: 4 }, output_tokens: 10, total_tokens: 20 } } }],
     ]) response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
     response.end();
     return;
@@ -177,7 +184,7 @@ const nativeSpawn = async (_id, options) => {
   assert.equal(options.mcp, undefined, "The native shell bootstrap must not initialize the Buzz bridge");
   nativeSpawns++;
   const child = spawn(process.env.CODEX_MCP_TEST_BINARY || "codex", ["app-server"], {
-    cwd: options.cwd,
+    cwd: options.cwd ?? temporaryDirectory,
     // CODEX_HOME selects an isolated test configuration using Codex's own option.
     // User MCP commands, credentials and plugins are never loaded by this check.
     env: { ...process.env, CODEX_HOME: temporaryDirectory },
@@ -217,7 +224,7 @@ try {
   await assert.rejects(access(startMarker), "model discovery must not start configured MCP programs");
   rpc = await new CodexRpc(nativeSpawn, { cwd: temporaryDirectory }).open();
   const { config: normalized } = await rpc.request("config/read", { cwd: temporaryDirectory });
-  const params = threadParams(settings(), temporaryDirectory, "Local MCP integration fixture.", normalized, bridge);
+  const params = threadParams(settings(), temporaryDirectory, usageIdentity, normalized, bridge);
   const opened = await rpc.request("thread/start", params);
   const { thread } = opened;
   const inventory = await rpc.request("mcpServerStatus/list", { threadId: thread.id });
@@ -247,7 +254,7 @@ try {
     if (method === "connection/closed") rejectTurn(new Error(event.message));
   });
   try {
-    await rpc.request("turn/start", turnParams(opened, "Run the local approval fixture."));
+    await rpc.request("turn/start", turnParams(opened, usagePrompt));
     await Promise.race([waitingModel, completed]);
     const live = await readTranscript({ spawn: nativeSpawn }, { threadId: thread.id, cwd: temporaryDirectory });
     assert.ok(live.turns.flatMap((turn) => turn.items).some((item) => item.text.includes("Run the local approval fixture.")));
@@ -297,6 +304,25 @@ try {
   assert.equal(modelInputs.length, requestsBeforeRead, "reading history must not call the model");
   assert.equal(initializations, initBeforeRead, "reading history must not reconnect the Buzz MCP bridge");
   await assert.rejects(access(startMarker), "reading history must not start configured MCP programs");
+  const usageHost = {
+    spawn: nativeSpawn,
+    readFile: async (path) => {
+      assert.ok((await realpath(path)).startsWith((await realpath(temporaryDirectory)) + "/"));
+      return readFile(path);
+    },
+  };
+  const usage = createUsageReader(usageHost, { ownerReadable: () => true });
+  const usageAgent = { key: usagePubkey, pubkey: usagePubkey };
+  const usageOptions = () => ({ since: Date.now() - 60_000, signal: AbortSignal.timeout(20_000) });
+  const [recorded] = await usage(usageAgent, usageOptions());
+  assert.equal(recorded.id, thread.id);
+  assert.equal(recorded.channelId, usageChannel);
+  assert.equal(recorded.title, firstRequest);
+  assert.deepEqual(recorded.observations[0].tokens, { input: 6, output: 10, cacheRead: 4, cacheWrite: 0 });
+  assert.equal(recorded.observations[0].model, opened.model);
+  assert.deepEqual(recorded.gaps, []);
+  await assert.rejects(access(startMarker), "reading usage must not start configured MCP programs");
+  assert.equal(modelInputs.length, requestsBeforeRead, "reading usage must not call the model");
   // Grow only this isolated fixture's persisted history. A real resume that
   // hydrates all turns would now exceed the plugin's 4 MiB output frame bound.
   assert.ok(thread.path);
@@ -306,7 +332,7 @@ try {
   const rollout = (await readFile(thread.path, "utf8")).trimEnd().split("\n").map((line) => {
     const event = JSON.parse(line);
     if (!enlarged && event.type === "response_item" && event.payload?.type === "message" && event.payload.role === "user") {
-      event.payload.content = [{ type: "input_text", text: historyMarker + " ".repeat(4 * 1024 * 1024) }];
+      event.payload.content = [...event.payload.content, { type: "input_text", text: historyMarker + " ".repeat(4 * 1024 * 1024) }];
       enlarged = true;
     }
     return JSON.stringify(event);
@@ -363,18 +389,19 @@ try {
   }, {
     getItem: (key) => values.get(key) ?? null,
     setItem: (key, value) => values.set(key, value),
+    removeItem: (key) => values.delete(key),
   });
   // The stub accepts arbitrary model names. Use a listed model for the composer
   // check so its available effort levels come from the installed Codex catalog.
   const model = catalog.models.find(({ efforts }) => efforts.includes("low") && efforts.includes("high"));
   assert.ok(model, "the real catalog must offer a model with Low and High");
-  const agent = { key: "fixture", config: settings({ workspace: temporaryDirectory, model: model.value }) };
+  const agent = { ...usageAgent, config: settings({ workspace: temporaryDirectory, model: model.value }) };
   const choices = await runtime.models(agent);
   assert.equal(choices.current, model.value);
   assert.equal(choices.models[0].effort, "high");
   const pick = choices.models[0].efforts.find(({ id }) => id === "low");
   assert.ok(pick, "the real catalog must offer the effort the owner can pick");
-  runtime.store.write(runtime.store.key("fixture", "runtime-smoke"), {
+  runtime.store.write(runtime.store.key(agent.key, usageChannel), {
     threadId: thread.id, cwd: temporaryDirectory, cursor: "fixture",
   });
   const beforeLargeResume = modelInputs.length;
@@ -390,7 +417,7 @@ try {
     .flatMap((item) => item.content ?? []).map((part) => part.text ?? "").join("\n");
   assert.ok(developerText(modelInputs[beforeLargeResume]).includes(instructionMarker),
     "current developer context beyond the first chunk must reach the resumed model");
-  const runtimeKey = runtime.store.key("fixture", "runtime-smoke");
+  const runtimeKey = runtime.store.key(agent.key, usageChannel);
   const live = await runtime.transcript({ key: runtimeKey, ...runtime.store.read(runtimeKey) });
   assert.equal(live.turns.at(-1)?.status, "inProgress", "runtime metadata must restore accurate live status on isolated reads");
   assert.equal(runtime.jobs.size, 1, "reading Activity must leave execution alive");
@@ -471,9 +498,9 @@ try {
   await assert.rejects(access(startMarker), "the resumed thread must honor the newly disabled MCP server");
   assert.ok(latestDeveloper(modelInputs[beforeClear]).includes("including values that are now empty or absent"));
   assert.equal(latestDeveloper(modelInputs[beforeClear]).includes("Updated instructions"), false);
-  system = "Standalone instructions fixture.";
+  system = `${usageIdentity}\nStandalone instructions fixture.`;
   const beforeOnce = modelInputs.length;
-  assert.deepEqual(await runtime.runOnce({ delivery: { agent: { key: "fixture" }, config: settings({ workspace: temporaryDirectory }) },
+  assert.deepEqual(await runtime.runOnce({ delivery: { agent, config: settings({ workspace: temporaryDirectory }) },
     key: "standalone-smoke", signal: AbortSignal.timeout(20_000), prompt: async () => "Standalone smoke fixture." }), { ok: true });
   assert.ok(JSON.stringify(modelInputs[beforeOnce].input).includes("Standalone context\\nStandalone smoke fixture."));
   assert.equal(turnStarts.at(-1).hasContext, false, "standalone must use only thread/start for developer instructions");
@@ -482,6 +509,35 @@ try {
   assert.equal(runtime.jobs.size, 0);
   assert.equal(nativeSpawns, warmSpawns + 3, "standalone execution must own its process");
   assert.deepEqual(fallbacks, [], "a standalone turn has no implicit publication destination");
+
+  await runtime.control(agent, { channelId: usageChannel }, "new");
+  assert.equal(runtime.store.read(runtimeKey), undefined);
+  const afterNewSession = await usage(usageAgent, usageOptions());
+  assert.deepEqual(afterNewSession.map(({ id }) => id), [thread.id],
+    "usage must retain a cleared conversation and exclude the ephemeral standalone turn");
+  rpc = await new CodexRpc(nativeSpawn).open();
+  await rpc.request("thread/archive", { threadId: thread.id });
+  await rpc.close();
+  let pages = 0;
+  const pagedUsage = createUsageReader({
+    spawn: nativeSpawn,
+    async readFilePage(path, start, end) {
+      assert.ok((await realpath(path)).startsWith((await realpath(temporaryDirectory)) + "/"));
+      pages++;
+      const handle = await open(path, "r");
+      try {
+        const { bytesRead, buffer } = await handle.read(Buffer.alloc(end - start), 0, end - start, start);
+        const { size } = await handle.stat();
+        return { bytes: buffer.subarray(0, bytesRead), size };
+      } finally { await handle.close(); }
+    },
+  });
+  const archived = await pagedUsage(usageAgent, usageOptions());
+  assert.deepEqual(archived.map(({ id }) => id), [thread.id]);
+  assert.ok(pages > 1, "the archived rollout must cross a page boundary");
+  assert.deepEqual(archived[0].observations, afterNewSession[0].observations);
+  assert.ok(!Object.hasOwn(archived[0], "title") && !Object.hasOwn(archived[0], "channelId"));
+  console.log("PASS: Usage retains cleared and archived conversations, reads page boundaries, and excludes ephemeral turns and unverified titles.");
 
   const contextAgent = { ...agent, key: "context-smoke" };
   const firstContext = "Context deduplication initial instructions.";

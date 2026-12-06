@@ -2351,6 +2351,7 @@ test("plugin activation registers a 1.x harness without launching a process", as
       host: f.host, agents: { ...f.agents, register: (value) => registrations.push(value) },
       effect: (effect) => { cleanups.push(effect()); } });
     assert.equal(registrations[0].id, "codex-mcp");
+    assert.equal(typeof registrations[0].usage, "function");
     assert.equal(registrations[0].protection, undefined);
     assert.deepEqual(registrations[0].syncedSettings?.schema, {
       model: "string", effort: "string", scope: ["thread", "channel"],

@@ -14,6 +14,11 @@ const MAX_PROCESS_AGE_MS = 10 * 60_000;
 const MAX_IDLE_PROCESSES = 2;
 const MCP_CALL_MATCH_MS = 5000;
 const BUZZ_MESSAGE_TOOLS = new Set(["send", "reply_in_subthread"]);
+const USAGE_READERS = 4;
+const USAGE_SETTLE_MS = 2000;
+const USAGE_PAGE_BYTES = 4 * 1024 * 1024;
+const OVERSIZED_ROLLOUT = Symbol("oversized rollout");
+const SUBAGENT_SOURCES = ["subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther"];
 
 class FrameTooLarge extends Error {
   constructor() { super("Codex output exceeded the frame limit."); }
@@ -793,6 +798,398 @@ async function readThreadHistory(host, saved, { signal = new AbortController().s
 
 export function readTranscript(host, saved, signal) {
   return readThreadHistory(host, saved, { signal });
+}
+
+const usageMembership = (key, pubkey) => key === pubkey || key.startsWith(`${pubkey}@`);
+
+function usageStart(sections, pubkey) {
+  const context = sections.find(({ tag }) => tag === "context");
+  if (!context || sections[0].tag !== "buzz-runtime" || !pubkey) return;
+  const lines = context.body.split("\n");
+  const field = (name) => {
+    const prefix = `${name}: `;
+    const matches = lines.filter((line) => line.startsWith(prefix));
+    if (matches.length === 1) return matches[0].slice(prefix.length).trim();
+  };
+  const key = field("Agent");
+  if (!key || !usageMembership(key, pubkey) || field("Scope") === "standalone") return;
+  const channel = /^(?:.* \(#([^)\s]+)\)|(\S+))$/.exec(field("Channel") ?? "");
+  const channelId = channel?.[1] ?? channel?.[2];
+  if (!channelId) return; // Standalone turns have no conversation rollout.
+  const root = field("Session scope") === "thread" ? buzzEventId(field("Thread root")) : undefined;
+  const source = sections.find(isSourceSection);
+  const requestLine = source?.body.split("\n").find((line) => line.startsWith("Request: "));
+  let request;
+  try {
+    const event = source && sourceEvent(source);
+    request = requestLine ? JSON.parse(requestLine.slice("Request: ".length)) : event?.content;
+  } catch { /* Leave the title absent when the request could not be decoded. */ }
+  const title = text(request).split(/\r?\n/, 1)[0].trim();
+  return { pubkey, key, place: { channelId, ...(root && { root }), ...(title && { title }) } };
+}
+
+function usageTokens(usage) {
+  const total = duration(usage.input_tokens);
+  const cacheRead = duration(usage.cached_input_tokens);
+  const cacheWrite = duration(usage.cache_write_input_tokens);
+  const output = duration(usage.output_tokens);
+  // Codex includes both cache counts in input_tokens. If either is unknown,
+  // the uncached input is unknown too.
+  const input = total !== undefined && cacheRead !== undefined && cacheWrite !== undefined
+    ? Math.max(0, total - cacheRead - cacheWrite) : undefined;
+  return {
+    ...(input !== undefined && { input }),
+    ...(output !== undefined && { output }),
+    ...(cacheRead !== undefined && { cacheRead }),
+    ...(cacheWrite !== undefined && { cacheWrite }),
+  };
+}
+
+function usageDigest(id, root) {
+  let owner, pubkey, first = Infinity, last = 0, unreadable = 0, unfinished = false;
+  let model = "";
+  const models = new Map(), observations = [];
+  function read(line, terminated) {
+    if (!line.trim()) return true;
+    let entry;
+    try { entry = JSON.parse(line); } catch {
+      if (terminated) unreadable++;
+      else unfinished = true;
+      return true;
+    }
+    const at = Date.parse(entry?.timestamp);
+    const payload = entry?.payload;
+    if (!payload || !Number.isFinite(at)) return true;
+    first = Math.min(first, at);
+    last = Math.max(last, at);
+    if (root && !owner && entry.type === "response_item" && payload.type === "message") {
+      const message = (Array.isArray(payload.content) ? payload.content : []).map((part) => text(part?.text)).join("\n");
+      if (payload.role === "developer" && !pubkey) {
+        pubkey = message.split(/\r?\n/).map((line) => /^You are .* \(pubkey ([0-9a-f]{64})\)/.exec(line))
+          .find(Boolean)?.[1];
+      }
+      if (payload.role === "user") {
+        const sections = splitPrompt(message);
+        // The first routing envelope establishes the session's provenance.
+        // A later matching prompt cannot claim a different harness's thread.
+        if (sections.some(({ tag }) => tag === "context" || tag === "buzz-runtime")) {
+          if (/^<buzz-runtime>\r?\n/.test(message)) owner = usageStart(sections, pubkey);
+          if (!owner) return false;
+        }
+      }
+    }
+    if (entry.type === "turn_context" && text(payload.model)) {
+      model = payload.model;
+      if (payload.turn_id) models.set(payload.turn_id, model);
+    }
+    if (entry.type !== "token_usage_record" || !payload.usage ||
+        (payload.thread_id && payload.thread_id !== id)) return true;
+    const requestId = text(payload.response_id);
+    observations.push({
+      ...(requestId && { requestId }),
+      at,
+      model: text(payload.model) || models.get(payload.turn_id) || model || "codex",
+      tokens: usageTokens(payload.usage),
+    });
+    return true;
+  }
+  return {
+    read,
+    result: (cut = false) => ({
+      owner, first, last, unreadable, unfinished: unfinished || cut,
+      observations: root && !owner ? [] : observations,
+    }),
+  };
+}
+
+// Keep the limit across simultaneous dashboard reads of different agents.
+let usageFilesInFlight = 0;
+const usageFileWaiters = [];
+async function usageFile(host, { id, path, updatedAt }, root, signal) {
+  if (typeof path !== "string" || !path.endsWith(".jsonl")) return;
+  if (usageFilesInFlight < USAGE_READERS) usageFilesInFlight++;
+  else await new Promise((resolve) => usageFileWaiters.push(resolve));
+  try {
+    signal.throwIfAborted();
+    const digest = usageDigest(id, root);
+    const decoder = new TextDecoder();
+    let tail = "";
+    const read = (bytes, stream) => {
+      const lines = (tail + decoder.decode(bytes, { stream })).split("\n");
+      tail = lines.pop();
+      return lines.every((line) => digest.read(line, true));
+    };
+    const readHost = async (load) => {
+      try {
+        const data = await load();
+        signal.throwIfAborted();
+        return data;
+      } catch (error) {
+        signal.throwIfAborted();
+        // A filesystem failure belongs to this rollout. Keep native details
+        // private and let the caller mark the session incomplete.
+        if (error?.message === `${path} is larger than 50 MB`) return OVERSIZED_ROLLOUT;
+      }
+    };
+    if (typeof host.readFilePage === "function") {
+      let offset = 0, size;
+      // Take the size from the first page so an active rollout cannot extend
+      // this read indefinitely. A shorter file means the read is incomplete.
+      do {
+        signal.throwIfAborted();
+        const end = Math.min(offset + USAGE_PAGE_BYTES, size ?? Infinity);
+        const page = await readHost(() => host.readFilePage(path, offset, end));
+        if (!page || page === OVERSIZED_ROLLOUT) {
+          const partial = digest.result();
+          // A failed page leaves its buffered line unverified. Keep only the
+          // complete records already read, and only attribute a proven root.
+          if (offset > 0 && (!root || partial.owner)) {
+            return { ...partial, last: Math.max(partial.last, updatedAt * 1000), pageReadFailed: true };
+          }
+          return page;
+        }
+        size ??= page.size;
+        const bytes = page.bytes.subarray(0, Math.max(0, size - offset));
+        if (!read(bytes, true)) return digest.result();
+        offset += bytes.length;
+        if (offset < size && (!bytes.length || page.size < size)) return digest.result(true);
+      } while (offset < size);
+      tail += decoder.decode();
+    } else {
+      const bytes = await readHost(() => host.readFile(path));
+      if (!bytes || bytes === OVERSIZED_ROLLOUT) return bytes;
+      if (!read(bytes, false)) return digest.result();
+    }
+    digest.read(tail, false);
+    return digest.result();
+  } finally {
+    const next = usageFileWaiters.shift();
+    if (next) next();
+    else usageFilesInFlight--;
+  }
+}
+
+async function listUsageThreads(rpc, signal, options, since = -Infinity) {
+  const threads = [], cursors = new Set();
+  let cursor;
+  do {
+    signal.throwIfAborted();
+    const page = await rpc.request("thread/list", {
+      modelProviders: [], useStateDbOnly: true, limit: 50, sortKey: "updated_at",
+      ...options, ...(cursor && { cursor }),
+    });
+    signal.throwIfAborted();
+    const recent = page.data.filter(({ updatedAt }) => updatedAt * 1000 >= since);
+    threads.push(...recent);
+    if (!page.data.length || recent.length < page.data.length) break;
+    cursor = page.nextCursor;
+    if (cursor && cursors.has(cursor)) throw new Error("Codex repeated a usage page.");
+    if (cursor) cursors.add(cursor);
+  } while (cursor);
+  return threads;
+}
+
+async function listUsageHistory(rpc, signal, options, since) {
+  const pages = await Promise.all([false, true].map((archived) =>
+    listUsageThreads(rpc, signal, { ...options, archived }, since)));
+  return pages.flat();
+}
+
+async function usageDescendants(rpc, signal, rootId) {
+  const seen = new Set([rootId]);
+  const descendants = [];
+  const pending = [rootId];
+  let unverified = false;
+  for (const parentThreadId of pending) {
+    const children = await listUsageHistory(rpc, signal, { parentThreadId, sourceKinds: SUBAGENT_SOURCES });
+    for (const child of children) {
+      // Require the response to confirm the lineage, even on an app-server
+      // that accepts but ignores a filter it does not support.
+      if (child.parentThreadId !== parentThreadId) {
+        unverified = true;
+        continue;
+      }
+      if (seen.has(child.id)) continue;
+      seen.add(child.id);
+      descendants.push(child);
+      pending.push(child.id);
+    }
+  }
+  descendants.sort((a, b) => a.id.localeCompare(b.id));
+  return { descendants, unverified };
+}
+
+const usageStamp = ({ id, path, updatedAt }) => [id, path, updatedAt];
+const usageSettled = (thread, now) => thread.updatedAt * 1000 < now - USAGE_SETTLE_MS;
+
+async function usageSnapshot(host, thread, root, { descendants, unverified }, signal) {
+  let { first, last, unreadable, unfinished } = root;
+  const gaps = [], observations = [...root.observations];
+  if (root.pageReadFailed) gaps.push("Part of the rollout could not be read");
+  if (unverified) gaps.push("A subagent’s parent could not be verified");
+  for (const child of descendants) {
+    const digest = await usageFile(host, child, false, signal);
+    if (digest === OVERSIZED_ROLLOUT) {
+      gaps.push("A subagent’s rollout exceeds the file read limit");
+      continue;
+    }
+    if (digest === undefined) {
+      gaps.push("A subagent’s rollout is unavailable");
+      continue;
+    }
+    if (digest.pageReadFailed) gaps.push("Part of a subagent’s rollout could not be read");
+    first = Math.min(first, digest.first);
+    last = Math.max(last, digest.last);
+    unreadable += digest.unreadable;
+    unfinished ||= digest.unfinished;
+    for (const observation of digest.observations) observations.push(observation);
+  }
+  if (unreadable) gaps.push(`${unreadable} rollout line${unreadable === 1 ? "" : "s"} unreadable`);
+  if (unfinished) gaps.push("A rollout ended with an incomplete record");
+  const requests = new Set();
+  return {
+    id: thread.id, ...root.owner.place, startedAt: first, lastAt: last, gaps,
+    observations: observations.filter(({ requestId }) => {
+      if (!requestId) return true;
+      if (requests.has(requestId)) return false;
+      requests.add(requestId);
+      return true;
+    }).sort((a, b) => a.at - b.at),
+  };
+}
+
+const sortUsage = (a, b) => b.lastAt - a.lastAt || a.id.localeCompare(b.id);
+
+function incompleteUsage(thread, gap, place, earlier) {
+  const lastAt = thread.updatedAt * 1000;
+  return {
+    id: thread.id, ...place,
+    startedAt: earlier?.startedAt ?? timestamp(thread.createdAt * 1000) ?? lastAt,
+    lastAt: Math.max(earlier?.lastAt ?? 0, lastAt),
+    gaps: [...(earlier?.gaps ?? []), gap],
+    observations: earlier?.observations ?? [],
+  };
+}
+
+export function createUsageReader(host, { ownerReadable, savedSessions } = {}) {
+  let cache = new Map();
+  const scans = new Map();
+  async function collect(since, controller) {
+    const { signal } = controller;
+    const rpc = new CodexRpc(host.spawn.bind(host));
+    const stop = () => { void rpc.close().catch(() => {}); };
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      signal.throwIfAborted();
+      await rpc.open();
+      const threads = await listUsageHistory(rpc, signal, {}, since);
+      // Subagents contribute only through their parent, even if a Codex
+      // version includes them in the top-level listing.
+      const roots = threads.filter((thread) => !thread.parentThreadId &&
+        !thread.source?.subAgent && !thread.forkedFromId && !thread.attachedToThreadId);
+      const queue = [...new Map(roots.map((thread) => [thread.id, thread])).values()];
+      const earlier = cache, reads = new Map(), sessions = [], unreadable = [];
+      const now = Date.now();
+      const worker = async () => {
+        for (let thread; (thread = queue.shift());) {
+          signal.throwIfAborted();
+          const stamp = JSON.stringify(usageStamp(thread));
+          const cached = earlier.get(thread.id);
+          let root = cached?.stamp === stamp ? cached.root : undefined;
+          if (!root) {
+            root = await usageFile(host, thread, true, signal);
+            if (root === undefined || root === OVERSIZED_ROLLOUT) {
+              const gap = root === OVERSIZED_ROLLOUT
+                ? "The rollout exceeds this Buzz build’s 50 MB file read limit" : "The rollout is unavailable";
+              if (cached?.root.owner && cached.path === thread.path) {
+                reads.set(thread.id, cached);
+                sessions.push({ owner: cached.root.owner, session: incompleteUsage(thread, gap, cached.root.owner.place,
+                  cached.session ?? { startedAt: cached.root.first, lastAt: cached.root.last,
+                    observations: cached.root.observations }) });
+              } else unreadable.push({ thread, gap });
+              continue;
+            }
+          }
+          const settled = usageSettled(thread, now) && !root.unfinished && !root.unreadable && !root.pageReadFailed;
+          if (settled) reads.set(thread.id, { stamp, path: thread.path, root });
+          if (!root.owner || !root.last) continue;
+          const tree = await usageDescendants(rpc, signal, thread.id);
+          const treeStamp = JSON.stringify([tree.unverified, tree.descendants.map(usageStamp)]);
+          let session = cached?.stamp === stamp && cached.treeStamp === treeStamp ? cached.session : undefined;
+          if (!session) {
+            session = await usageSnapshot(host, thread, root, tree, signal);
+            if (settled && !session.gaps.length &&
+                tree.descendants.every((child) => usageSettled(child, now))) {
+              reads.set(thread.id, { stamp, path: thread.path, root, treeStamp, session });
+            }
+          } else {
+            reads.set(thread.id, cached);
+          }
+          if (session.lastAt >= since) sessions.push({ owner: root.owner, session });
+        }
+      };
+      await Promise.all(Array.from({ length: USAGE_READERS }, worker));
+      signal.throwIfAborted();
+      cache = reads;
+      return { sessions, unreadable };
+    } finally {
+      controller.abort();
+      signal.removeEventListener("abort", stop);
+      await rpc.close();
+    }
+  }
+
+  return async (agent, { since, signal }) => {
+    signal.throwIfAborted();
+    if (agent.protection) throw new Error("Codex with MCP cannot read usage for protected agents.");
+    let scan = scans.get(since);
+    if (!scan) {
+      const controller = new AbortController();
+      scan = { controller, readers: 0, result: collect(since, controller) };
+      scans.set(since, scan);
+    }
+    scan.readers++;
+    let abort;
+    const stopped = new Promise((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+    });
+    try {
+      const result = await Promise.race([scan.result, stopped]).catch(() => {
+        signal.throwIfAborted();
+        throw new Error("Could not read Codex with MCP usage.");
+      });
+      signal.throwIfAborted();
+      const sessions = result.sessions.filter(({ owner }) =>
+        owner.key === agent.key && owner.pubkey === agent.pubkey).map(({ session }) => session);
+      if (result.unreadable.length && savedSessions && usageMembership(agent.key, agent.pubkey)) {
+        const bindings = new Map(savedSessions(agent.key).filter((row) => row.threadId)
+          .map((row) => [row.threadId, row]));
+        for (const { thread, gap } of result.unreadable) {
+          const binding = bindings.get(thread.id);
+          if (binding?.cwd && binding.cwd === thread.cwd) {
+            const { channelId, root } = binding;
+            sessions.push(incompleteUsage(thread, gap, { channelId, ...(root && { root }) }));
+          }
+        }
+      }
+      const projected = [];
+      for (const snapshot of sessions.sort(sortUsage)) {
+        const { channelId, root: _, title: __, ...counts } = snapshot;
+        const session = ownerReadable?.(agent.key, channelId) === true ? snapshot : counts;
+        const revision = await digestSystem(JSON.stringify(session));
+        signal.throwIfAborted();
+        projected.push({ ...session, revision });
+      }
+      return projected;
+    } finally {
+      signal.removeEventListener("abort", abort);
+      if (--scan.readers === 0) {
+        scans.delete(since);
+        scan.controller.abort();
+      }
+    }
+  };
 }
 
 export async function cleanTerminals(rpc, threadId) {
@@ -1851,6 +2248,10 @@ export function apply(ctx) {
     resumes: true,
     protectionUnavailable: "This plugin does not implement protected-agent containment.",
     models: (agent) => runtime.models(agent),
+    usage: createUsageReader(ctx.host, {
+      ownerReadable: (key, channelId) => ctx.agents.conversationReads?.(key)?.ownerReadable?.(channelId),
+      savedSessions: (key) => runtime.store.list(key),
+    }),
     run: (delivery) => runtime.run(delivery),
     runOnce: (turn) => runtime.runOnce(turn),
     retire: async (key) => { await runtime.retire(key); clearDraft(key); },

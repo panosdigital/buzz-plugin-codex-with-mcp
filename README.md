@@ -10,6 +10,7 @@ A **panosdigital** plugin that runs local [Codex](https://github.com/openai/code
 - Set thinking effort from Buzz’s composer without changing the agent’s saved settings.
 - Keep separate conversations per thread or per channel, with saved session bindings.
 - Open live and saved transcripts from an agent's activity bubble, with expandable tool details and code formatting.
+- See token usage for saved local conversations and their subagents in Buzz's Usage dashboard.
 - Use Stop and New session controls, with explicit execution-access settings.
 - Sync model, reasoning effort and conversation scope through Buzz; instructions use Buzz's separate instructions artifact.
 
@@ -17,7 +18,7 @@ A **panosdigital** plugin that runs local [Codex](https://github.com/openai/code
 
 | Component | Compatibility                                                                                |
 | --------- | -------------------------------------------------------------------------------------------- |
-| Buzz      | Desktop 1.0.x verified, plugin API 1. Buzz 0.5 is unsupported. Other builds need validation. |
+| Buzz      | Desktop plugin API 1. Usage shows counts on builds without an owner-read check, including 1.0.5–1.0.7. Buzz 0.5 is unsupported. |
 | Codex     | An already installed, signed-in `codex` executable on Buzz's process PATH.                   |
 
 There is no plugin dependency-install or build step. The runtime is the self-contained `plugin.js` module plus `manifest.json`; artwork is included in the source folder.
@@ -78,7 +79,10 @@ The plugin stores session IDs, workspace, prompt cursor and optional conversatio
 
 ## Limitations and troubleshooting
 
-- Protected agents, execution targets, voice, Compact and usage reporting are not implemented.
+- Protected agents, execution targets, voice and Compact are unsupported.
+- Usage reads indexed local Codex conversations, including archives and conversations cleared with **New session**, while Codex retains their history. Standalone Attention turns are ephemeral and have no saved usage history. Token fields omitted by Codex stay unknown.
+- Usage includes a conversation title and link only when Buzz confirms the owner can read its channel. Desktop builds with paged file reads can process large rollouts in chunks. On builds with a 50 MB file limit, Usage marks verified oversized conversations as incomplete. An oversized conversation whose membership cannot be verified is excluded.
+  If the owner loses channel access while Usage stays open and a refresh reads an incomplete rollout or omits the session, Buzz Desktop’s in-memory merge can keep showing the previous title and link until a complete refresh of that session or a reload.
 - Each provider uses separate sessions. When switching types, supported destinations carry over instructions and custom workspace paths. Codex with MCP and the bundled Codex and Claude types share the `~/.buzz` default. Review the new provider's settings.
 - With Codex 0.172.0 or later, follow-ups can reuse the loaded Codex thread, its external MCP sessions, and the Buzz bridge for up to five minutes after completion. The bridge checks each Buzz tool call against the active thread and turn's App Server event. This also works with threads saved before this update. Earlier Codex versions reopen the thread with a fresh Buzz bridge each turn.
 - The plugin keeps up to two idle processes across its agents and conversations. When both slots are occupied, it evicts the least recently used idle entry. That slot stays reserved until its process and bridge close. A newly completed conversation can use any slot that opens before its own reuse deadline. A follow-up to an evicted conversation resumes its saved thread. Processes are eligible for reuse for at most ten minutes from startup because Codex can cache account state. Changes in Buzz's tool catalog, account status reported by Codex, effective Codex config, execution access, or model and effort reopen the saved thread in a fresh process. Changing workspace requires New session. Run utilities that need to stay available independently of Codex under a separate service manager.
@@ -98,7 +102,7 @@ node --test
 node scripts/smoke.mjs
 ```
 
-The complete test suite uses Node's built-in runner. The integration check starts Codex with local MCP fixtures and a local model stub. It covers reads, publishing, approval restrictions, warm stdio and HTTP MCP reuse, MCP config changes, context updates, execution access, and live and saved transcript reads.
+The complete test suite uses Node's built-in runner. The integration check starts Codex with local MCP fixtures and a local model stub. It covers reads, publishing, approval restrictions, warm stdio and HTTP MCP reuse, MCP config changes, context updates, execution access, live and saved transcript reads, and usage reporting from an actual saved rollout.
 
 ## License and disclaimer
 
