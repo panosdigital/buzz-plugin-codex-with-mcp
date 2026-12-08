@@ -1,73 +1,83 @@
-# Codex with MCP for Buzz
+# Codex with MCP
 
 <p><img src="icon.png" alt="Codex with MCP" width="96" height="96" /></p>
 
-A **panosdigital** plugin that runs local [Codex](https://github.com/openai/codex) agents in [Buzz](https://buzz.xyz) with the MCP servers already configured for Codex.
+Run local [Codex](https://github.com/openai/codex) agents in [Buzz](https://buzz.xyz) Desktop with the MCP servers already configured for Codex. Buzz supplies the agent identity, conversation context, and messaging tools; Codex supplies the models, account, and external MCP configuration.
+
+Codex with MCP is an independent **panosdigital** project and is not affiliated with, sponsored by, or endorsed by OpenAI, Block, or the Buzz maintainers.
 
 ## Features
 
-- Use enabled local and remote Codex MCP servers with their configured authentication and tool restrictions.
-- Reply through Buzz tools under the agent's own identity and permissions.
-- Choose a model and supported reasoning effort from the local Codex catalog.
-- Set thinking effort from Buzz’s composer without changing the agent’s saved settings.
-- Keep separate conversations per thread or per channel, with saved session bindings.
-- Open live and saved transcripts from an agent's activity bubble, with expandable tool details and code formatting.
-- See token usage for saved local conversations and their subagents in Buzz's Usage dashboard.
-- Use Stop and New session controls, with explicit execution-access settings.
-- Sync model, reasoning effort and conversation scope through Buzz; instructions use Buzz's separate instructions artifact.
+- Use enabled local and remote Codex MCP servers with their configured authentication, approval policies, and tool restrictions.
+- Reply through Buzz messaging and collaboration tools under the agent’s own identity and permissions.
+- Choose a model and supported reasoning effort from the local Codex catalog, with per-message thinking overrides in Buzz’s composer.
+- Keep separate conversations by thread or channel, with saved session bindings.
+- Open live and saved Activity transcripts from an agent’s activity bubble, with expandable tool details and code formatting.
+- Use **Stop** and **New session** controls, with explicit execution-access settings.
+- See token usage for saved local conversations and their subagents in Buzz’s **Usage** dashboard.
+- Sync model, reasoning effort, and conversation scope through Buzz; instructions use Buzz’s separate instructions artifact.
 
 ## Requirements
 
-| Component | Compatibility                                                                                |
-| --------- | -------------------------------------------------------------------------------------------- |
-| Buzz      | Desktop plugin API 1. Usage shows counts on builds without an owner-read check, including 1.0.5–1.0.7. Buzz 0.5 is unsupported. |
-| Codex     | An already installed, signed-in `codex` executable on Buzz's process PATH.                   |
+- **Buzz Desktop** with Plugin API 1 and harness support. Usage shows counts on builds without an owner-read check, including 1.0.5–1.0.7. Buzz 0.5 is unsupported.
+- **Codex CLI** (`codex`) already installed, signed in, and available on Buzz Desktop’s PATH.
 
-There is no plugin dependency-install or build step. The runtime is the self-contained `plugin.js` module plus `manifest.json`; artwork is included in the source folder.
+There is no dependency-install or build step. The plugin loads directly from `manifest.json`, `plugin.js`, `README.md`, and `icon.png`.
 
-## Install from Git
+## Installation
+
+### Install from Git
 
 1. In Buzz Desktop, open **Settings → Plugins → Manage plugins → Add**.
-2. In **Git or GitHub repository**, enter `https://github.com/panosdigital/buzz-plugin-codex-with-mcp`. Leave **Branch or tag** blank to follow `main`, or enter a tag from [GitHub Releases](https://github.com/panosdigital/buzz-plugin-codex-with-mcp/releases) to install that release.
-3. Review the process, file and MCP access, then confirm installation and enable the plugin.
-4. Create an agent with the **Codex with MCP** type. Choose its workspace and instructions, then ask it for a read-only action using one of your configured MCP servers.
+2. In **Git or GitHub repository**, enter `https://github.com/panosdigital/buzz-plugin-codex-with-mcp`.
+3. Leave **Branch or tag** blank to follow `main`, or enter a published tag from [GitHub Releases](https://github.com/panosdigital/buzz-plugin-codex-with-mcp/releases). Leave **Folder** blank.
+4. Choose **Find**, select **Codex with MCP**, and review the process, file, and MCP access. Install and enable the plugin.
+5. [Set up an agent](#set-up-an-agent).
 
-For an existing Git installation, use **Check for updates** in the plugin's settings.
+### Install from a local folder
 
-## Install from a local folder
+1. Download and extract a reviewed source archive from [GitHub Releases](https://github.com/panosdigital/buzz-plugin-codex-with-mcp/releases) containing `manifest.json`, `plugin.js`, `README.md`, and `icon.png`.
+2. In Buzz Desktop, open **Settings → Plugins → Manage plugins → Add → Browse** and select that folder. **Browse** retains a reloadable source-folder link.
+3. Review the process, file, and MCP grants, then install and enable the plugin.
+4. [Set up an agent](#set-up-an-agent).
 
-Download and extract a source archive from [GitHub Releases](https://github.com/panosdigital/buzz-plugin-codex-with-mcp/releases).
+### Set up an agent
 
-1. Obtain a reviewed source folder containing `manifest.json`, `plugin.js` and `README.md`.
-2. In Buzz, open **Settings → Plugins → Manage plugins → Add → Browse** and select that folder.
-3. Review the process, file and MCP grants, then confirm installation.
-4. Create a test agent and select **Codex with MCP**. Set its Workspace directory and instructions.
-5. Keep Model and Thinking on their Default choices to inherit local Codex settings, or select explicit values.
-6. Ask for one harmless read through an MCP server you already use, then verify the result and Buzz reply.
+1. In Buzz, open **Agents → New agent**.
+2. In **Harness**, choose **Codex with MCP** under **Local**.
+3. Give the agent a name, choose its **Workspace** and **Instructions**, and keep **Model** and **Thinking** on Default (to inherit local Codex settings) or pick explicit values. Select **Create agent**.
+4. Mention the agent and ask for one read-only action through a configured MCP server to verify the tool call and Buzz reply.
 
-Use **Browse** to retain a reloadable source-folder link. Buzz's normal install review owns permissions and activation.
+### Update
 
-Development and public builds use plugin ID `digital.panos.buzz-plugin-codex-with-mcp` and agent type `digital.panos.buzz-plugin-codex-with-mcp/codex-mcp`. Both use the same local session-storage namespace, `digital.panos.buzz-plugin-codex-with-mcp/session/`.
+These steps apply to installations of `digital.panos.buzz-plugin-codex-with-mcp` (agent type `digital.panos.buzz-plugin-codex-with-mcp/codex-mcp`, session storage `digital.panos.buzz-plugin-codex-with-mcp/session/`). Updating preserves saved settings.
 
-## Thinking controls in the composer
+- **Git install.** Open **Codex with MCP** in **Settings → Plugins → Manage plugins** and choose **Check for updates**. To follow a different branch or tag, remove the plugin and add it again with that ref.
+- **Folder install.** Replace the files in the linked source folder with the reviewed release, then open the plugin in **Manage plugins** and choose **Update**. Review any grant changes.
 
-When you mention one of your Codex with MCP agents, open the composer’s model and effort controls to pick a thinking level for its current model. Ordinary messages apply the choice to the next run. Solo chats remember their choice until you reset it. Set the agent’s model and default thinking level in its Identity settings.
+## Configuration
 
-## Workspace and execution access
+### Agent settings
 
-Workspace is the agent's starting directory and the main write boundary in workspace-only mode. The default is `~/.buzz`; choose a narrower project directory when appropriate. Reads outside that tree, permitted temporary directories and additional configured roots follow Codex's effective policy.
+- **Model** and **Thinking** set the default Codex model and reasoning effort in **Identity** settings. When you mention a Codex with MCP agent, Buzz’s composer lets you override thinking effort for its current model: ordinary messages apply the choice to the next run, and solo chats remember it until reset.
+- **Instructions** give the agent standing guidance.
+- **Workspace** sets the agent’s starting directory and the main write boundary in workspace-only mode. The default is `~/.buzz`; choose a narrower project directory when appropriate. Reads outside that tree, permitted temporary directories, and additional configured roots follow Codex’s effective policy.
+- **Sessions** groups conversations by thread or by channel.
+- **Execution access** controls command sandboxing on this device (see below).
 
-| Execution access         | Command behavior                                                                                                                                  |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Read only                | Restricts filesystem writes. Networking and local services may also be restricted.                                                                |
-| Workspace only — default | Allows workspace/temp writes subject to Codex policy. Local services, background utilities and access outside the permitted roots may be blocked. |
-| Full host access         | Permits broad filesystem and network access for commands.                                                                                         |
+### Execution access
 
-Workspace and execution access stay local to the device. Saving an explicit access choice applies when the next turn starts or resumes its saved session. Updating the plugin preserves saved choices. The workspace-only default differs from Buzz 1.0.2's bundled Codex harness, which uses full host access for ordinary turns.
+Workspace and execution access stay local to the device. Saving an explicit access choice applies when the next turn starts or resumes its saved session. The workspace-only default differs from Buzz 1.0.2’s bundled Codex harness, which uses full host access for ordinary turns.
 
-MCP servers have their own execution and service permissions. Restricting Codex's command sandbox does not make MCP operations read-only. Runs decline interactive approval and elicitation requests; complete authentication before using a server.
+| Execution access | Command behavior |
+| --- | --- |
+| **Read only** | Restricts filesystem writes. Networking and local services may also be restricted. |
+| **Workspace only** *(default)* | Allows workspace and temp writes subject to Codex policy. Local services, background utilities, and access outside permitted roots may be blocked. |
+| **Full host access** | Permits broad filesystem and network access for commands. |
 
-## Access and data handling
+MCP servers have their own execution and service permissions. Restricting Codex’s command sandbox does not make MCP operations read-only. Runs decline interactive approval and elicitation requests; complete authentication before using a server.
+
+## Permissions and data handling
 
 The manifest requests:
 
@@ -75,50 +85,48 @@ The manifest requests:
 - **File access:** resolve the workspace and read files for host-authorized operations such as attachments.
 - **MCP access:** serve a loopback Buzz bridge bound to the admitted agent and conversation.
 
-Buzz authorizes and signs its own operations. The plugin does not pass a private Buzz signing key to Codex. Its host-bound Buzz tool catalog is approved at the Codex layer; Buzz still enforces the agent's identity and permissions. External MCP approval policies, enabled state, transports and tool filters are preserved. The internal server name `buzz_codex_mcp` is reserved.
+Buzz authorizes and signs its own operations; the plugin does not pass a private Buzz signing key to Codex. Its host-bound Buzz tool catalog is approved at the Codex layer while Buzz enforces the agent’s identity and permissions. External MCP approval policies, enabled state, transports, and tool filters are preserved. The internal server name `buzz_codex_mcp` is reserved.
 
-The plugin stores session IDs, workspace, prompt cursor and optional conversation label/time locally. It does not copy transcript bodies, normalized MCP configuration or authentication headers into that store. Codex, Buzz and MCP servers retain their own storage and data-handling behavior. Prompts, files and tool calls may reach the configured model provider and connected services. The plugin operates no separate telemetry backend.
+The plugin stores session IDs, workspace, prompt cursor, and optional conversation label/time locally. It does not copy transcript bodies, normalized MCP configuration, or authentication headers into that store, and it operates no telemetry backend. Codex, Buzz, and connected MCP servers retain their own storage and data-handling policies; prompts, files, and tool calls may reach the configured model provider and connected services.
 
 ## Limitations and troubleshooting
 
-- Protected agents, execution targets, voice and Compact are unsupported.
-- Usage reads indexed local Codex conversations, including archives and conversations cleared with **New session**, while Codex retains their history. Standalone Attention turns are ephemeral and have no saved usage history. Token fields omitted by Codex stay unknown.
-- Usage includes a conversation title and link only when Buzz confirms the owner can read its channel. Desktop builds with paged file reads can process large rollouts in chunks. On builds with a 50 MB file limit, Usage marks verified oversized conversations as incomplete. An oversized conversation whose membership cannot be verified is excluded.
-  If the owner loses channel access while Usage stays open and a refresh reads an incomplete rollout or omits the session, Buzz Desktop’s in-memory merge can keep showing the previous title and link until a complete refresh of that session or a reload.
-- Each provider uses separate sessions. When switching types, supported destinations carry over instructions and custom workspace paths. Codex with MCP and the bundled Codex and Claude types share the `~/.buzz` default. Review the new provider's settings.
-- With Codex 0.172.0 or later, follow-ups can reuse the loaded Codex thread, its external MCP sessions, and the Buzz bridge for up to five minutes after completion. The bridge checks each Buzz tool call against the active thread and turn's App Server event. This also works with threads saved before this update. Earlier Codex versions reopen the thread with a fresh Buzz bridge each turn.
-- The plugin keeps up to two idle processes across its agents and conversations. When both slots are occupied, it evicts the least recently used idle entry. That slot stays reserved until its process and bridge close. A newly completed conversation can use any slot that opens before its own reuse deadline. A follow-up to an evicted conversation resumes its saved thread. Processes are eligible for reuse for at most ten minutes from startup because Codex can cache account state. Changes in Buzz's tool catalog, account status reported by Codex, effective Codex config, execution access, or model and effort reopen the saved thread in a fresh process. Changing workspace requires New session. Run utilities that need to stay available independently of Codex under a separate service manager.
-- An initial visible MCP tool list may be incomplete while optional servers start. Tool discovery alone does not verify authentication or a successful call.
-- In Buzz 1.0.2, changing away from native Codex can fail during the previous harness's cleanup with `thread not found`. A restart while agent work is idle, followed by retrying the Save before another native turn, resolved an observed case. This is a host-transition recovery, not a plugin session reset.
-- The transcript and settings use host CSS roles with native HTML menus. Full visual parity with bundled controls is not guaranteed.
+- **Unsupported Buzz features:** Protected agents, execution targets, voice, and Compact are unsupported.
+- **Usage dashboard:** Reads indexed local Codex conversations, including archives and conversations cleared with **New session**, while Codex retains their history. Standalone Attention turns are ephemeral and have no saved usage history. Token fields omitted by Codex stay unknown.
+  - Conversation titles and links appear only when Buzz confirms the owner can read the channel. Desktop builds with paged file reads process large rollouts in chunks; on builds with a 50 MB file limit, verified oversized conversations are marked incomplete and unverified ones are excluded. If the owner loses channel access while Usage stays open and a refresh reads an incomplete rollout or omits the session, Buzz Desktop’s in-memory merge can keep showing the previous title and link until a complete refresh or reload.
+- **Switching harnesses:** Each harness uses separate sessions. When switching types, supported destinations carry over instructions and custom workspace paths (`~/.buzz` is shared with bundled Codex and Claude). Review settings after switching.
+  - In Buzz 1.0.2, switching away from native Codex can fail during cleanup with `thread not found`. Restarting while agent work is idle and retrying **Save** before another native turn resolved an observed case.
+- **Warm process reuse (Codex 0.172.0+):** Follow-ups can reuse the loaded Codex thread, external MCP sessions, and Buzz bridge for up to 5 minutes after completion (including threads saved before this update); earlier Codex versions reopen the thread in a fresh bridge each turn. The plugin keeps up to 2 idle processes (LRU eviction, max 10-minute lifetime from startup). Changes to Buzz’s tool catalog, Codex account status, effective Codex config, execution access, or model/effort reopen the saved thread in a fresh process; changing workspace requires **New session**. Run long-lived utilities under a separate service manager.
+- **MCP discovery and UI:** An initial MCP tool list may be incomplete while optional servers start; discovery alone does not confirm authentication. Transcript and settings controls use host CSS roles with native HTML menus, so full visual parity with bundled controls is not guaranteed.
 
-When reporting an issue, include the plugin version and Buzz revision, Buzz/Codex versions, operating system, selected execution mode and a minimal reproduction. Remove credentials and private conversation content from shared diagnostics.
+When reporting an issue, include the plugin version, Buzz and Codex versions, operating system, selected execution mode, and a minimal reproduction. Remove credentials and private conversation content from shared diagnostics.
 
-## Development
+## Development and verification
 
-Use an already installed Node.js and Codex CLI. No package installation is required:
+Use an already installed Node.js and Codex CLI with no package installation required:
 
 ```sh
-node --check plugin.js
-node --test
-node scripts/smoke.mjs
+npm run check
+npm test
+npm run smoke
 ```
 
-The complete test suite uses Node's built-in runner. The integration check starts Codex with local MCP fixtures and a local model stub. It covers reads, publishing, approval restrictions, warm stdio and HTTP MCP reuse, MCP config changes, context updates, execution access, live and saved transcript reads, and usage reporting from an actual saved rollout.
+The test suite uses Node’s built-in test runner (`node --test`). `npm run smoke` exercises Codex with local MCP fixtures and a local model stub, covering reads, publishing, approval restrictions, warm stdio and HTTP MCP reuse, MCP config changes, context updates, execution access, live and saved transcripts, and Usage reporting from a saved rollout.
 
-## License and disclaimer
+## License
 
-Original project code and documentation are **MIT licensed, copyright 2026 panosdigital**. See [LICENSE](LICENSE).
+Original code and documentation are licensed under the [MIT License](LICENSE), copyright 2026 panosdigital.
 
-The `displayCommand` helper was renamed and adapted from Buzz’s `shellCommand` helper, copyright 2026 Block, Inc. It retains its Apache-2.0 license. See [NOTICE.md](NOTICE.md) for the source and changes and [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt) for the full license.
+The `displayCommand` helper was renamed and adapted from Buzz’s `shellCommand` helper, copyright 2026 Block, Inc., and retains its [Apache License 2.0](licenses/Apache-2.0.txt). See [NOTICE.md](NOTICE.md) for source and change details.
 
-This is an independent panosdigital project. It is not affiliated with, sponsored by or endorsed by OpenAI, Block or the Buzz maintainers. Product names and marks belong to their respective owners. The plugin is provided **as is**, without warranty; it does not guarantee model output, tool behavior, compatibility, availability or third-party service access. Review the access you grant and use it only with resources you are authorized to access. The applicable license texts govern warranty and liability.
+The plugin is provided **as is**, without warranty; it does not guarantee model output, tool behavior, compatibility, availability, or third-party service access. Review the access you grant and use it only with resources you are authorized to access. Product names and marks belong to their respective owners.
 
-## Licenses for packaged distributions
+## Packaged licenses
 
-The license texts below accompany the code in Buzz’s packed plugin.
+The license texts below accompany the code in Buzz’s packed plugin distribution.
 
-### MIT License
+<details>
+<summary>MIT License (panosdigital)</summary>
 
 ```text
 MIT License
@@ -144,10 +152,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Apache License 2.0
+</details>
 
 <details>
-<summary>Full license text for the adapted displayCommand helper</summary>
+<summary>Apache License 2.0 (adapted displayCommand helper)</summary>
 
 ```text
                                  Apache License
