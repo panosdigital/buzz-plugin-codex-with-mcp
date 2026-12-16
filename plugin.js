@@ -334,12 +334,18 @@ export class CodexRpc {
     }
   }
 
-  send(message) {
+  send(message, request) {
     if (this.failure) return Promise.reject(this.failure);
     const data = `${JSON.stringify(message)}\n`;
     const write = this.writes.then(async () => {
       if (this.failure) throw this.failure;
       if (!this.process) throw new Error("Codex is not connected.");
+      // A response can arrive before the previous native write settles.
+      // Hand off only when this request can write its first chunk.
+      if (request) {
+        if (!this.pending.has(message.id)) return; // Timed out while queued.
+        request.beforeWrite?.();
+      }
       // Keep each native host write below its 1 MiB limit and never interleave frames.
       for (let start = 0; start < data.length;) {
         let end = Math.min(start + 64 * 1024, data.length);
@@ -355,7 +361,7 @@ export class CodexRpc {
     return write;
   }
 
-  request(method, params = {}, timeoutMs = this.requestTimeoutMs) {
+  request(method, params = {}, timeoutMs = this.requestTimeoutMs, beforeWrite) {
     if (this.failure) return Promise.reject(this.failure);
     const id = ++this.next;
     return new Promise((resolve, reject) => {
@@ -363,8 +369,9 @@ export class CodexRpc {
         this.pending.delete(id);
         reject(new Error(`Codex ${method} timed out.`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      void this.send({ id, method, params }).catch((error) => {
+      const request = { resolve, reject, timer, beforeWrite };
+      this.pending.set(id, request);
+      void this.send({ id, method, params }, request).catch((error) => {
         clearTimeout(timer);
         this.pending.delete(id);
         reject(error);
@@ -1568,7 +1575,7 @@ export class CodexMcpRuntime {
       if (stale()) throw dropped;
       signal.throwIfAborted();
     };
-    let succeeded = false;
+    let succeeded = false, droppedBeforeHandoff = false;
     let unsubscribe = () => {};
     const finishTools = () => {
       gate?.finish();
@@ -1768,14 +1775,16 @@ export class CodexMcpRuntime {
       });
       const params = turnParams(opened, prompt.text, updateContext ? system : undefined);
       check();
-      // Codex can persist an update even if the turn is interrupted or loses
-      // its RPC reply. Invalidate the old digest so a retry can restore it.
-      if (updateContext && saved.systemDigest !== undefined)
-        this.store.write(key, { ...saved, systemDigest: undefined });
-      gate.threadId = threadId;
-      handedOff = true;
-      delivery.accepted?.();
-      const started = await rpc.request("turn/start", params);
+      const started = await rpc.request("turn/start", params, undefined, () => {
+        check();
+        // Codex can persist an update even if the turn is interrupted or loses
+        // its RPC reply. Invalidate the old digest so a retry can restore it.
+        if (updateContext && saved.systemDigest !== undefined)
+          this.store.write(key, { ...saved, systemDigest: undefined });
+        gate.threadId = threadId;
+        handedOff = true;
+        delivery.accepted?.();
+      });
       if (turnId && started.turn?.id && started.turn.id !== turnId)
         throw new Error("Codex returned a different active turn ID.");
       turnId = started.turn?.id ?? turnId;
@@ -1804,6 +1813,7 @@ export class CodexMcpRuntime {
       finishTools();
       // A setup wait can also reject after the wake has gone stale.
       if (!handedOff && (problem === dropped || stale())) {
+        droppedBeforeHandoff = true;
         if (conversation) delivery.ignored?.();
         return;
       }
@@ -1842,9 +1852,12 @@ export class CodexMcpRuntime {
           if (!kept && entry) await this.closeEntry(entry);
         }
       } catch (problem) {
-        const error = asError(problem);
-        error.cleanupFailure = true;
-        throw error;
+        // Keep stale drops silent after attempting all cleanup.
+        if (!droppedBeforeHandoff) {
+          const error = asError(problem);
+          error.cleanupFailure = true;
+          throw error;
+        }
       }
     }
   }

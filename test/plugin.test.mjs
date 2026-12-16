@@ -128,7 +128,7 @@ function withToolCatalog(invoke, catalog = []) {
     ? { jsonrpc: "2.0", id: message.id, result: { tools: catalog } } : invoke(message);
 }
 
-function fixture({ complete = true, fail, interceptTurnStart, finalSend = false, normalized = {}, resolved = {},
+function fixture({ complete = true, fail, interceptTurnStart, holdThreadWrite, finalSend = false, normalized = {}, resolved = {},
   modelPages = [], turnPages = [], itemPages = {}, resumeTurns = [],
   account = { account: { type: "chatgpt" } }, version = "0.172.0" } = {}) {
   const storage = new MemoryStorage();
@@ -206,6 +206,7 @@ function fixture({ complete = true, fail, interceptTurnStart, finalSend = false,
             if (message.method === "turn/start") result = { turn: { id: `turn-${++turnCount}` } };
             if (message.method === "thread/backgroundTerminals/list") result = { data: [], nextCursor: null };
             send({ id: message.id, result });
+            if (holdThreadWrite && ["thread/start", "thread/resume"].includes(message.method)) await holdThreadWrite;
             if (message.method === "turn/start") {
               const turnId = result.turn.id;
               send({ method: "turn/started", params: { threadId, turn: result.turn } });
@@ -525,6 +526,32 @@ for (const mode of ["run", "runOnce"]) {
     assert.equal(f.replies.length, mode === "run" ? 1 : 0);
   });
 
+  test(`${mode} drops a wake queued behind a native write after the thread response`, { timeout: 2000 }, async (t) => {
+    const queued = deferred(), release = deferred();
+    const f = fixture({ holdThreadWrite: release.promise });
+    t.after(() => f.runtime.dispose());
+    const wake = guardedDelivery(f);
+    if (mode === "run") f.runtime.store.write(f.runtime.store.key("agent", "channel"),
+      { threadId: "saved", cwd: "/home/test/.buzz", systemDigest: "previous" });
+    const saved = new Map(f.storage.values);
+    const send = CodexRpc.prototype.send;
+    t.mock.method(CodexRpc.prototype, "send", function (message, ...args) {
+      const written = send.call(this, message, ...args);
+      if (message.method === "turn/start") queued.resolve();
+      return written;
+    });
+    const running = execute(f, wake.delivery);
+    await queued.promise;
+    wake.invalidate();
+    release.resolve();
+    await running;
+    assert.deepEqual(wake.events, mode === "run" ? ["ignored"] : []);
+    assert.equal(f.calls.some(({ method }) => method === "turn/start"), false);
+    assert.deepEqual(f.storage.values, saved);
+    assert.equal(f.replies.length, 0);
+    assert.equal(f.restores, mode === "run" ? 1 : 0);
+  });
+
   test(`${mode} accepts at dispatch, acknowledges the response and keeps tools live after invalidation`, async (t) => {
     const f = fixture({ finalSend: true, interceptTurnStart() {
       wake.events.push("turn/start");
@@ -541,6 +568,38 @@ for (const mode of ["run", "runOnce"]) {
     assert.equal(f.replies.length, 0);
   });
 }
+
+test("a fresh process lost during prompt preparation cannot accept a wake", async () => {
+  const f = fixture(), wake = guardedDelivery(f);
+  const prepare = f.kit.turnPrompt;
+  f.kit.turnPrompt = async (...args) => {
+    const prompt = await prepare(...args);
+    await f.processes[0].kill();
+    return prompt;
+  };
+  await assert.rejects(f.run(wake.delivery), /Codex exited/);
+  assert.deepEqual(wake.events, []);
+  assert.equal(f.restores, 1);
+  assert.equal(f.turns.length, 0);
+  assert.equal(f.storage.values.size, 0);
+});
+
+test("a stale wake stays silent when terminal cleanup fails", async () => {
+  const f = fixture({ fail: "thread/backgroundTerminals/clean" }), wake = guardedDelivery(f);
+  const prepare = f.kit.turnPrompt;
+  f.kit.turnPrompt = async (...args) => {
+    const prompt = await prepare(...args);
+    wake.invalidate();
+    return prompt;
+  };
+  await f.run(wake.delivery);
+  assert.deepEqual(wake.events, ["ignored"]);
+  assert.equal(f.restores, 1);
+  assert.equal(f.turns.length, 0);
+  assert.equal(f.replies.length, 0);
+  assert.equal(f.processes[0].ended, true);
+  assert.equal(f.bridges[0].closeCount, 1);
+});
 
 test("a guarded delivery deadline reached during prompt preparation prevents dispatch", async () => {
   const f = fixture(), deadline = new AbortController();
@@ -2900,6 +2959,29 @@ test("RPC declines interactive approvals and rejects unsupported elicitation", a
   assert.equal(f.calls.find((x) => x.id === "approve").result.decision, "decline");
   assert.equal(f.calls.find((x) => x.id === "elicit").error.code, -32601);
   await rpc.close();
+});
+
+test("a request that times out in the writer queue cannot hand off later", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const rpc = new CodexRpc(), release = deferred(), events = [];
+  rpc.process = { async write() { events.push("write"); } };
+  rpc.writes = release.promise;
+  const timedOut = assert.rejects(rpc.request("turn/start", {}, 100, () => events.push("accepted")), /timed out/);
+  t.mock.timers.tick(100);
+  await timedOut;
+  release.resolve();
+  await rpc.writes;
+  assert.deepEqual(events, []);
+});
+
+test("a long prompt hands off exactly once before the first native chunk", async () => {
+  const rpc = new CodexRpc(), events = [];
+  rpc.process = { async write(chunk) {
+    events.push("write");
+    if (chunk.endsWith("\n")) rpc.read('{"id":1,"result":{}}\n');
+  } };
+  await rpc.request("turn/start", { text: "a".repeat(90_000) }, undefined, () => events.push("accepted"));
+  assert.deepEqual(events, ["accepted", "write", "write"]);
 });
 
 test("RPC preserves emoji across native UTF-8 write boundaries and serializes long frames", async () => {
