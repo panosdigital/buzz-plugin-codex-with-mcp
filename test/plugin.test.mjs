@@ -452,6 +452,122 @@ test("saved custom model and effort values stay visible until the owner changes 
   assert.equal(config.effort, "future-effort");
 });
 
+function guardedDelivery(f, overrides) {
+  const events = [];
+  let current = true;
+  const delivery = f.delivery({
+    current: () => current,
+    ignored() { events.push("ignored"); },
+    accepted() { events.push("accepted"); },
+    acknowledged() { events.push("acknowledged"); },
+    ...overrides,
+  });
+  return { delivery, events, invalidate() { current = false; } };
+}
+
+test("a wake invalidated during conversation lookup never joins the lane", async () => {
+  const f = fixture(), wake = guardedDelivery(f), lookup = deferred();
+  f.kit.conversation = () => lookup.promise;
+  let held = false;
+  const running = f.runtime.run({ ...wake.delivery, workingUntil() { held = true; } });
+  wake.invalidate();
+  lookup.resolve({ key: "channel" });
+  await running;
+  assert.deepEqual(wake.events, ["ignored"]);
+  assert.equal(held, false);
+  assert.equal(f.processes.length, 0);
+  assert.equal(f.replies.length, 0);
+});
+
+for (const mode of ["run", "runOnce"]) {
+  const execute = async (f, delivery, prompt = async () => "Standalone") => {
+    if (mode === "run") return f.run(delivery);
+    const result = await f.runtime.runOnce({ delivery, key: "timer", signal: new AbortController().signal, prompt });
+    assert.deepEqual(result, { ok: true });
+  };
+
+  for (const stage of ["resolveDirectory", "initialize", "account/read", "thread/start"]) {
+    test(`${mode} drops a wake invalidated during ${stage} before the next setup step`, async () => {
+      const f = fixture({ fail(message) { if (message.method === stage) wake.invalidate(); } });
+      const wake = guardedDelivery(f);
+      if (stage === "resolveDirectory") f.host.resolveDirectory = async () => { wake.invalidate(); return "/workspace"; };
+      await execute(f, wake.delivery);
+      assert.deepEqual(wake.events, mode === "run" ? ["ignored"] : []);
+      if (stage === "resolveDirectory") assert.equal(f.bridges.length, 0);
+      if (stage === "initialize") assert.equal(f.calls.some(({ method }) => method === "account/read"), false);
+      if (stage === "account/read") assert.equal(f.calls.some(({ method }) => method === "config/read"), false);
+      assert.equal(f.prompts.length, 0);
+      assert.equal(f.calls.some(({ method }) => method === "turn/start"), false);
+      assert.equal(f.storage.values.size, 0);
+      assert.equal(f.replies.length, 0);
+      assert.ok(f.processes.every((process) => process.ended));
+      assert.ok(f.bridges.every((bridge) => bridge.closeCount === 1));
+    });
+  }
+
+  test(`${mode} rechecks after building turn/start parameters before writing state or accepting`, async (t) => {
+    const f = fixture();
+    t.after(() => f.runtime.dispose());
+    if (mode === "run") await f.run(f.delivery());
+    const saved = new Map(f.storage.values);
+    const wake = guardedDelivery(f, { config: settings({ instructions: "Changed context" }) });
+    // Invalidate while turnParams reads the prepared prompt, after all awaits.
+    const text = { toString() { wake.invalidate(); return "Late prompt"; } };
+    const prepare = f.kit.turnPrompt;
+    f.kit.turnPrompt = async (...args) => ({ ...await prepare(...args), text });
+    f.kit.standalonePrompt = () => text;
+    const before = f.calls.length;
+    await execute(f, wake.delivery);
+    assert.deepEqual(wake.events, mode === "run" ? ["ignored"] : []);
+    assert.equal(f.calls.slice(before).some(({ method }) => method === "turn/start"), false);
+    assert.equal(f.restores, mode === "run" ? 1 : 0);
+    assert.deepEqual(f.storage.values, saved);
+    assert.equal(f.replies.length, mode === "run" ? 1 : 0);
+  });
+
+  test(`${mode} accepts at dispatch, acknowledges the response and keeps tools live after invalidation`, async (t) => {
+    const f = fixture({ finalSend: true, interceptTurnStart() {
+      wake.events.push("turn/start");
+      wake.invalidate();
+    } });
+    t.after(() => f.runtime.dispose());
+    const wake = guardedDelivery(f);
+    let sent = 0;
+    f.kit.tools = () => withToolCatalog(async () => { sent++; return { result: {} }; });
+    await execute(f, wake.delivery);
+    assert.deepEqual(wake.events, ["accepted", "turn/start", "acknowledged"]);
+    assert.equal(sent, 1);
+    assert.equal(f.restores, 0);
+    assert.equal(f.replies.length, 0);
+  });
+}
+
+test("a guarded delivery deadline reached during prompt preparation prevents dispatch", async () => {
+  const f = fixture(), deadline = new AbortController();
+  const wake = guardedDelivery(f, { signal: deadline.signal });
+  const prepare = f.kit.turnPrompt;
+  f.kit.turnPrompt = async (...args) => {
+    const prompt = await prepare(...args);
+    deadline.abort(new DOMException("Delivery expired", "TimeoutError"));
+    return prompt;
+  };
+  await f.run(wake.delivery);
+  assert.deepEqual(wake.events, ["ignored"]);
+  assert.equal(f.restores, 1);
+  assert.equal(f.turns.length, 0);
+  assert.equal(f.replies.length, 0);
+});
+
+test("a setup rejection after invalidation drops the wake without an error reply", async () => {
+  const f = fixture(), wake = guardedDelivery(f);
+  f.kit.systemPrompt = async () => { wake.invalidate(); throw new Error("Preparation failed"); };
+  await f.run(wake.delivery);
+  assert.deepEqual(wake.events, ["ignored"]);
+  assert.equal(f.replies.length, 0);
+  assert.equal(f.processes[0].ended, true);
+  assert.equal(f.bridges[0].closeCount, 1);
+});
+
 test("expiry before admission does not launch or track work", async () => {
   const f = fixture(), gate = deferred(), entered = deferred(), deadline = new AbortController();
   const conversation = f.kit.conversation;
@@ -757,6 +873,33 @@ test("a warm bridge lost during prompt preparation resumes fresh with the same p
   assert.equal(f.turns.length, 2);
   assert.equal(f.calls.filter(({ method }) => method === "thread/resume").length, 1);
   assert.equal(f.bridges[1].closeCount, 0);
+});
+
+test("a wake invalidated while replacing a lost warm bridge restores notes and skips resume", async (t) => {
+  const f = fixture();
+  t.after(() => f.runtime.dispose());
+  await f.run(f.delivery());
+  const saved = new Map(f.storage.values);
+  const wake = guardedDelivery(f);
+  const prepare = f.kit.turnPrompt, serve = f.host.serveMcp;
+  f.kit.turnPrompt = async (...args) => {
+    const prompt = await prepare(...args);
+    await f.bridges[0].close();
+    return prompt;
+  };
+  f.host.serveMcp = async (...args) => {
+    const bridge = await serve(...args);
+    wake.invalidate();
+    return bridge;
+  };
+  await f.run(wake.delivery);
+  assert.deepEqual(wake.events, ["ignored"]);
+  assert.equal(f.restores, 1);
+  assert.equal(f.processes.length, 1);
+  assert.equal(f.bridges[1].closeCount, 1);
+  assert.equal(f.turns.length, 1);
+  assert.equal(f.replies.length, 1);
+  assert.deepEqual(f.storage.values, saved);
 });
 
 test("sync closes an idle bridge and process for a removed agent", async (t) => {
@@ -1218,6 +1361,10 @@ test("standalone execution refuses protected, disposed and pre-aborted work with
   const f = fixture(), aborted = new AbortController();
   aborted.abort();
   const turn = { delivery: f.delivery(), key: "timer", signal: new AbortController().signal, prompt: async () => "Fixture" };
+  const wake = guardedDelivery(f);
+  wake.invalidate();
+  assert.deepEqual(await f.runtime.runOnce({ ...turn, delivery: wake.delivery }), { ok: true });
+  assert.deepEqual(wake.events, []);
   assert.equal((await f.runtime.runOnce({ ...turn, delivery: f.delivery({ agent: { key: "agent", protection: {} } }) })).ok, false);
   assert.equal((await f.runtime.runOnce({ ...turn, signal: aborted.signal })).ok, false);
   await f.runtime.dispose();
@@ -1227,12 +1374,13 @@ test("standalone execution refuses protected, disposed and pre-aborted work with
 
 test("standalone eligibility is rechecked after prompt readiness and cleanup failures fail the result", async () => {
   const f = fixture(), gate = deferred(), entered = deferred();
-  let current = true;
-  const running = f.runtime.runOnce({ delivery: f.delivery({ current: () => current }), key: "timer", signal: new AbortController().signal,
+  const wake = guardedDelivery(f);
+  const running = f.runtime.runOnce({ delivery: wake.delivery, key: "timer", signal: new AbortController().signal,
     prompt: async () => { entered.resolve(); await gate.promise; return "Fixture"; } });
   await entered.promise;
-  current = false; gate.resolve();
+  wake.invalidate(); gate.resolve();
   assert.deepEqual(await running, { ok: true });
+  assert.deepEqual(wake.events, []);
   assert.equal(f.calls.some((call) => call.method === "thread/start"), false);
   const failed = fixture({ fail: "thread/backgroundTerminals/clean" });
   assert.deepEqual(await failed.runtime.runOnce({ delivery: failed.delivery(), key: "timer", signal: new AbortController().signal,
@@ -1345,18 +1493,20 @@ test("reverting instructions after an accepted interruption resends the previous
 });
 
 for (const stage of ["systemPrompt", "turnPrompt"]) {
-  test(`a request invalidated during ${stage} starts no model turn and restores unused notes`, async () => {
+  test(`a wake invalidated during ${stage} restores only consumed notes`, async () => {
     const f = fixture(), gate = deferred(), entered = deferred();
-    let current = true, ignored = 0;
+    const wake = guardedDelivery(f);
     const prepare = f.kit[stage];
     f.kit[stage] = async (...args) => { entered.resolve(); await gate.promise; return prepare(...args); };
-    const running = f.run(f.delivery({ current: () => current, ignored() { ignored++; } }));
+    const running = f.run(wake.delivery);
     await entered.promise;
-    current = false; gate.resolve();
+    wake.invalidate(); gate.resolve();
     await running;
     assert.equal(f.turns.length, 0);
-    assert.equal(ignored, 1);
-    assert.equal(f.restores, 1);
+    assert.deepEqual(wake.events, ["ignored"]);
+    assert.equal(f.replies.length, 0);
+    assert.equal(f.prompts.length, stage === "turnPrompt" ? 1 : 0);
+    assert.equal(f.restores, f.prompts.length);
     assert.equal(f.storage.values.size, 0);
     assert.equal(f.processes[0].ended, true);
     assert.equal(f.bridges[0].closeCount, 1);
@@ -1640,10 +1790,15 @@ for (const action of ["interrupt", "retire"]) {
 }
 
 test("turn failure restores unsent prompt notes, reports a blocker and releases resources", async () => {
-  const f = fixture({ fail: "turn/start" });
-  await assert.rejects(f.run(f.delivery()), /Fixture failure/);
+  const f = fixture({ fail(message) {
+    if (message.method !== "turn/start") return false;
+    wake.invalidate();
+    return true;
+  } });
+  const wake = guardedDelivery(f);
+  await assert.rejects(f.run(wake.delivery), /Fixture failure/);
+  assert.deepEqual(wake.events, ["accepted"]);
   assert.equal(f.restores, 1);
-  assert.equal(f.acknowledged, 0);
   assert.equal(f.storage.values.size, 0, "a rejected first turn must not save an unpersisted empty thread");
   assert.equal(f.replies[0].options.notifyOwner, true);
   assert.equal(f.processes[0].ended, true);
@@ -1691,16 +1846,20 @@ test("interruption reports cleanup failure rather than claiming all commands sto
   assert.match(f.replies[0].text, /cleanup needs attention/);
 });
 
-test("queued work is rechecked for eligibility before starting", async () => {
+test("queued work is rechecked for eligibility before starting", async (t) => {
   const f = fixture({ complete: false });
+  t.after(() => f.runtime.dispose());
   const first = f.run(f.delivery());
   await f.started(1);
-  let eligible = true, ignored = false;
-  const second = f.run(f.delivery({ current: () => eligible, ignored: () => { ignored = true; } }));
-  eligible = false;
+  const wake = guardedDelivery(f);
+  let second;
+  await f.runtime.run({ ...wake.delivery, workingUntil(pending) { second = pending; } });
+  assert.equal(f.runtime.jobs.size, 2);
+  wake.invalidate();
   await f.turns[0].finish(); await first; await second;
   assert.equal(f.processes.length, 1);
-  assert.equal(ignored, true);
+  assert.equal(f.turns.length, 1);
+  assert.deepEqual(wake.events, ["ignored"]);
 });
 
 test("retiring an agent cancels active and queued work and revokes the bridge", async () => {
@@ -2664,6 +2823,7 @@ test("plugin activation registers a 1.x harness without launching a process", as
       host: f.host, agents: { ...f.agents, register: (value) => registrations.push(value) },
       effect: (effect) => { cleanups.push(effect()); } });
     assert.equal(registrations[0].id, "codex-mcp");
+    assert.equal(registrations[0].supportsGuardedWake, true);
     assert.equal(typeof registrations[0].usage, "function");
     assert.equal(registrations[0].protection, undefined);
     assert.deepEqual(registrations[0].syncedSettings?.schema, {
