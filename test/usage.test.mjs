@@ -24,7 +24,8 @@ const signal = () => new AbortController().signal;
 const missing = (path) => new Error(`${path}: No such file`);
 const deferred = () => Promise.withResolvers();
 
-function fixture(threads, rollouts, { list, read, open, ownerReadable = () => true, savedSessions } = {}) {
+function fixture(threads, rollouts, { list, read, open, ownerReadable = () => true, savedSessions,
+  userAgent = "buzz_codex_mcp/0.179.0 (fixture)" } = {}) {
   const calls = [], paths = [], processes = [];
   const host = {
     async spawn(id, { onStdout, onStderr }) {
@@ -41,7 +42,7 @@ function fixture(threads, rollouts, { list, read, open, ownerReadable = () => tr
           let result;
           if (method === "initialize") {
             assert.equal(params.capabilities.experimentalApi, true);
-            result = { userAgent: "codex/0.174.0" };
+            result = { userAgent };
           } else {
             assert.equal(method, "thread/list");
             assert.deepEqual(params.modelProviders, []);
@@ -449,6 +450,101 @@ test("warm reads stop at the boundary page and only walk roots with new or chang
   assert.deepEqual(new Set(walks(f)), new Set([roots[1].id, added.id]));
 });
 
+test("global pagination detects a one-second update on an older page without walking unchanged trees", async (t) => {
+  t.mock.method(Date, "now", () => start + 4 * hour);
+  const main = thread("root");
+  const children = Array.from({ length: 51 }, (_, i) =>
+    thread("child-" + i, { parentThreadId: main.id, updatedAt: start / 1000 + i * 2 }));
+  const files = new Map(children.map(({ path }) => [path, file()]));
+  files.set(main.path, root());
+  const f = fixture([main, ...children], files, { list({ cursor, limit }, data) {
+    const offset = Number(cursor ?? 0);
+    const sorted = data.toSorted((a, b) => b.updatedAt - a.updatedAt);
+    return { data: sorted.slice(offset, offset + limit), nextCursor: offset + limit < data.length ? String(offset + limit) : null };
+  } });
+  await refresh(f);
+  f.calls.length = f.paths.length = 0;
+  await refresh(f);
+  assert.ok(lists(f).some(({ sourceKinds, cursor }) => sourceKinds && cursor));
+  assert.deepEqual(walks(f), []);
+  assert.deepEqual(f.paths, []);
+  children[0].updatedAt++;
+  files.set(children[0].path, file(used({ output_tokens: 21 })));
+  const [updated] = await refresh(f);
+  assert.equal(updated.observations[0].tokens.output, 21);
+});
+
+for (const daily of [false, true]) {
+  test(`${daily ? "daily" : "warm"} refresh detects a missing rollout despite unchanged scoped metadata`, async (t) => {
+    let now = start + 4 * hour;
+    t.mock.method(Date, "now", () => now);
+    const main = thread("root"), child = thread("child", { parentThreadId: main.id });
+    const files = new Map([[main.path, root()], [child.path, file(used({ output_tokens: 22 }))]]);
+    const f = fixture([main, child], files, { list(params, data) {
+      return { data: params.sourceKinds && !params.parentThreadId ? data.filter(({ path }) => files.has(path)) : data };
+    } });
+    assert.equal((await refresh(f))[0].observations[0].tokens.output, 22);
+    files.delete(child.path);
+    if (daily) now += 24 * hour;
+    const [missing] = await refresh(f);
+    assert.deepEqual(missing.observations, []);
+    assert.deepEqual(missing.gaps, ["A subagent’s rollout is unavailable"]);
+    files.set(child.path, file(used({ output_tokens: 23 })));
+    assert.equal((await refresh(f))[0].observations[0].tokens.output, 23);
+  });
+}
+
+test("an unverified server returning empty global lists cannot hide a first child", async (t) => {
+  const now = start + 4 * hour;
+  t.mock.method(Date, "now", () => now);
+  const main = thread("root"), rows = [main], files = new Map([[main.path, root()]]);
+  const f = fixture(rows, files, {
+    userAgent: "codex/0.174.0",
+    list: (params, data) => ({ data: params.sourceKinds && !params.parentThreadId ? [] : data }),
+  });
+  await refresh(f);
+  const child = thread("child", { parentThreadId: main.id, updatedAt: now / 1000 - 5 });
+  rows.push(child);
+  files.set(child.path, file(used({ output_tokens: 12 })));
+  const [session] = await refresh(f);
+  assert.equal(session.observations[0].tokens.output, 12);
+});
+
+for (const [version, trustEmpty] of [["0.178.9", false], ["0.179.0", true], ["0.180.0", true], ["1.0.0", true]]) {
+  test(`Codex ${version} ${trustEmpty ? "trusts" : "verifies"} empty global lists after overlapping reads`, async (t) => {
+    t.mock.method(Date, "now", () => start + 4 * hour);
+    const main = thread("root"), rows = [main], files = new Map([[main.path, root()]]);
+    const listing = deferred(), release = deferred();
+    let pause = false;
+    const f = fixture(rows, files, {
+      userAgent: `buzz_codex_mcp/${version} (fixture)`,
+      async list(params, data) {
+        if (pause && !params.archived && !params.sourceKinds) {
+          pause = false;
+          listing.resolve();
+          await release.promise;
+        }
+        return { data };
+      },
+    });
+    await refresh(f);
+    pause = true;
+    const slow = refresh(f, since + 1);
+    await listing.promise;
+    const added = thread("added");
+    rows.push(added);
+    files.set(added.path, root());
+    try {
+      assert.equal((await refresh(f, since + 2)).length, 2);
+    } finally { release.resolve(); }
+    assert.equal((await slow).length, 1);
+    f.calls.length = f.paths.length = 0;
+    assert.equal((await refresh(f)).length, 2);
+    assert.deepEqual(f.paths, []);
+    assert.equal(walks(f).length, trustEmpty ? 0 : 4);
+  });
+}
+
 for (const mode of ["rejected", "ignored", "empty"]) {
   test(`scoped verification handles a global subagent query that was ${mode}`, async (t) => {
     t.mock.method(Date, "now", () => start + hour);
@@ -486,9 +582,12 @@ test("narrow reads keep wider coverage, earlier windows and daily expiry force f
   assert.deepEqual(walks(f), []);
   assert.deepEqual(f.paths, []);
   now += hour;
-  assert.deepEqual(await refresh(f), wide);
+  assert.deepEqual(await refresh(f, start + 24 * hour), [wide[0]]);
   assert.ok(walks(f).includes(old.id));
   f.calls.length = 0;
+  assert.deepEqual(await refresh(f), wide);
+  assert.deepEqual(walks(f), []);
+  assert.deepEqual(f.paths, []);
   assert.deepEqual(await refresh(f, since - hour), wide);
   assert.ok(walks(f).includes(old.id));
   assert.deepEqual(f.paths, []);

@@ -37,11 +37,9 @@ function stableJson(value) {
     ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]])) : item);
 }
 
-function supportsTurnMetadata(userAgent) {
-  // 0.172.0 is the verified protocol floor for matching MCP call metadata to
-  // App Server item notifications. Older clients keep a fresh bridge per turn.
+function codexProtocolAtLeast(userAgent, minor) {
   const version = /^buzz_codex_mcp\/(\d+)\.(\d+)\.(\d+) /.exec(userAgent);
-  return !!version && (Number(version[1]) > 0 || Number(version[2]) >= 172);
+  return !!version && (Number(version[1]) > 0 || Number(version[2]) >= minor);
 }
 
 function isFinalBuzzSend(message) {
@@ -289,7 +287,11 @@ export class CodexRpc {
       clientInfo: { name: "buzz_codex_mcp", title: "Codex with MCP", version: PLUGIN_VERSION },
       capabilities: { experimentalApi: true },
     });
-    this.supportsTurnMetadata = supportsTurnMetadata(initialized?.userAgent);
+    // Older clients need a fresh bridge per turn without matching MCP call metadata.
+    this.supportsTurnMetadata = codexProtocolAtLeast(initialized?.userAgent, 172);
+    // Before the 0.179.0 protocol floor an empty list may mean the server
+    // silently ignored an unsupported global subagent query.
+    this.trustEmptySubagentList = codexProtocolAtLeast(initialized?.userAgent, 179);
     await this.send({ method: "initialized" });
     return this;
   }
@@ -1039,21 +1041,28 @@ const usageSettled = (thread, now) => thread.updatedAt * 1000 < now - USAGE_SETT
 // the parent-scoped walk, which verifies every edge in the tree.
 async function changedUsageTrees(rpc, signal, reads, from) {
   const known = new Map();
+  let childFrom = from;
   for (const [rootId, read] of reads) {
     if (!read.session) continue;
     known.set(rootId, { rootId });
-    for (const child of read.children) known.set(child.id, { rootId, child });
+    for (const child of read.children) {
+      known.set(child.id, { rootId, child });
+      // Even a one-second increment of an old child must be visible. Page
+      // the global index through the oldest cached child, independent of roots.
+      childFrom = Math.min(childFrom, child.updatedAt * 1000);
+    }
   }
   const changed = new Set();
   if (!known.size) return changed;
   let updates;
   try {
-    updates = await listUsageHistory(rpc, signal, { sourceKinds: SUBAGENT_SOURCES }, from);
+    updates = await listUsageHistory(rpc, signal, { sourceKinds: SUBAGENT_SOURCES }, childFrom);
   } catch (error) {
     signal.throwIfAborted();
     if (rpc.failure) throw error;
     return; // Older server rejected the global query. Walk all trees.
   }
+  if (!updates.length && !rpc.trustEmptySubagentList) return;
   const seen = new Set();
   for (const row of updates) {
     // Codex 0.179 supplies parentThreadId only on scoped queries.
@@ -1067,11 +1076,10 @@ async function changedUsageTrees(rpc, signal, reads, from) {
     const ancestor = known.get(parent);
     if (ancestor) changed.add(ancestor.rootId);
   }
-  // An empty response cannot establish support when we know children exist.
+  // Global lists omit missing rollouts even when scoped lists retain their
+  // old path and timestamp. Force those trees through a fresh snapshot.
   for (const { child, rootId } of known.values()) {
-    if (!child) continue;
-    if (!updates.length) return;
-    if (child.updatedAt * 1000 >= from && !seen.has(child.id)) changed.add(rootId);
+    if (child && !seen.has(child.id)) changed.add(rootId);
   }
   return changed;
 }
@@ -1133,8 +1141,9 @@ export function createUsageReader(host, { ownerReadable, savedSessions } = {}) {
     const now = Date.now(), previous = listing;
     const warm = previous && previous.since <= since && now >= previous.started &&
       now - previous.full < USAGE_RESCAN_MS;
-    // Even a narrow read refreshes the previous listing's entire tail.
-    const coverage = warm ? previous.since : since;
+    // A narrower request must preserve the wider period even when it
+    // triggers the daily full scan.
+    const coverage = Math.min(previous?.since ?? since, since);
     const from = warm ? Math.max(coverage, previous.before - USAGE_LOOKBACK_MS) : coverage;
     const earlier = previous?.reads ?? new Map(), reads = new Map();
     const sessions = [], unreadable = [];
@@ -1195,11 +1204,7 @@ export function createUsageReader(host, { ownerReadable, savedSessions } = {}) {
             continue;
           }
           const tree = await usageDescendants(rpc, signal, thread.id);
-          let session = cached?.root === root ? cached.session : undefined;
-          if (!session || tree.unverified || tree.descendants.length !== cached.children.length ||
-              tree.descendants.some((child, i) => !sameUsageThread(child, cached.children[i]))) {
-            session = await usageSnapshot(host, thread, root, tree, signal);
-          }
+          const session = await usageSnapshot(host, thread, root, tree, signal);
           if (settled && !session.gaps.length && tree.descendants.every((child) => usageSettled(child, now))) {
             reads.set(thread.id, { thread, root, children: tree.descendants.map(usageThread), session });
           } else {
