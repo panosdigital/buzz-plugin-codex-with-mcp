@@ -1612,6 +1612,7 @@ export class CodexMcpRuntime {
       const runConfig = { ...config, model: delivery.model || config.model, effort: delivery.effort || config.effort };
       const tools = this.kit.tools(delivery.agent, conversation, {
         read: (path) => { signal.throwIfAborted(); return this.host.readFile(path, { cwd }); },
+        workspaceAccess: true,
       });
       const readExecution = () => this.executionConfig(entry.rpc, cwd, runConfig, conversation ? tools : undefined, check);
       const discard = async () => {

@@ -775,6 +775,30 @@ test("a completed turn reuses the loaded Codex thread and Buzz bridge", async (t
   assert.equal(f.calls.filter((x) => x.method === "thread/unsubscribe").length, 1);
 });
 
+test("workspace tools use the current conversation across threads, channels and warm turns", async (t) => {
+  const f = fixture({ complete: false });
+  t.after(() => f.runtime.dispose());
+  f.kit.conversation = async (delivery) => delivery.conversation;
+  let toolContext;
+  f.kit.tools = (_agent, conversation, options) => withToolCatalog(async () => {
+    toolContext = { conversation, workspaceAccess: options.workspaceAccess };
+    return { result: { content: [] } };
+  }, [{ name: "workspace_list", inputSchema: { type: "object" } }]);
+
+  for (const [channel, root] of [["a", "one"], ["a", "two"], ["a", "one"], ["b", "one"]]) {
+    const conversation = { key: `${channel}/${root}`, channel, root, scope: "thread" };
+    const running = f.run(f.delivery({ conversation }));
+    await f.started(f.turns.length + 1);
+    const turn = f.turns.at(-1);
+    await turn.callTool({ id: 1, method: "tools/call", params: { name: "workspace_list", arguments: {} } });
+    await turn.finish();
+    await running;
+    assert.equal(toolContext.conversation, conversation);
+    assert.equal(toolContext.workspaceAccess, true);
+  }
+  assert.equal(f.bridges.length, 3);
+});
+
 test("warm Buzz calls require a matching current-turn Codex item and execute at most once", async (t) => {
   const f = fixture({ complete: false });
   t.after(() => f.runtime.dispose());
@@ -1346,14 +1370,17 @@ test("standalone Attention executes through the registered handler without a sav
   const existing = f.runtime.store.key("agent", "channel");
   f.runtime.store.write(existing, { threadId: "existing", cwd: "/workspace" });
   const before = f.storage.getItem(existing);
-  let promptCalls = 0, toolConversation = "unset";
+  let promptCalls = 0, toolContext;
   const tools = f.kit.tools;
-  f.kit.tools = (_agent, conversation, options) => { toolConversation = conversation; return tools(_agent, conversation, options); };
+  f.kit.tools = (agent, conversation, options) => {
+    toolContext = { conversation, workspaceAccess: options.workspaceAccess };
+    return tools(agent, conversation, options);
+  };
   const result = await view.runOnce({ delivery: f.delivery(), key: "timer", signal: new AbortController().signal,
     prompt: async () => { promptCalls++; return "Inspect the fixture; use an explicit destination if reporting."; } });
   assert.deepEqual(result, { ok: true });
   assert.equal(promptCalls, 1);
-  assert.equal(toolConversation, undefined);
+  assert.deepEqual(toolContext, { conversation: undefined, workspaceAccess: true });
   assert.equal(f.calls.find((call) => call.method === "thread/start").params.ephemeral, true);
   assert.match(f.calls.find((call) => call.method === "thread/start").params.developerInstructions, /no default Buzz destination/);
   assert.equal(f.calls.some((call) => call.method === "thread/resume"), false);
