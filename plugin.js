@@ -16,6 +16,8 @@ const MCP_CALL_MATCH_MS = 5000;
 const BUZZ_MESSAGE_TOOLS = new Set(["send", "reply_in_subthread"]);
 const USAGE_READERS = 4;
 const USAGE_SETTLE_MS = 2000;
+const USAGE_LOOKBACK_MS = 30 * 60_000;
+const USAGE_RESCAN_MS = 24 * 60 * 60_000;
 const USAGE_PAGE_BYTES = 4 * 1024 * 1024;
 const OVERSIZED_ROLLOUT = Symbol("oversized rollout");
 const SUBAGENT_SOURCES = ["subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther"];
@@ -986,9 +988,10 @@ async function listUsageThreads(rpc, signal, options, since = -Infinity) {
       ...options, ...(cursor && { cursor }),
     });
     signal.throwIfAborted();
-    const recent = page.data.filter(({ updatedAt }) => updatedAt * 1000 >= since);
-    threads.push(...recent);
-    if (!page.data.length || recent.length < page.data.length) break;
+    // Keep the boundary page. Even an older row can tell us that a cached
+    // stamp changed or that the server ignored a source filter.
+    threads.push(...page.data);
+    if (!page.data.length || page.data.some(({ updatedAt }) => updatedAt * 1000 < since)) break;
     cursor = page.nextCursor;
     if (cursor && cursors.has(cursor)) throw new Error("Codex repeated a usage page.");
     if (cursor) cursors.add(cursor);
@@ -1026,8 +1029,52 @@ async function usageDescendants(rpc, signal, rootId) {
   return { descendants, unverified };
 }
 
-const usageStamp = ({ id, path, updatedAt }) => [id, path, updatedAt];
+// Keep only listing metadata needed to recheck the rollout, never its preview.
+const usageThread = ({ id, path, updatedAt, parentThreadId, cwd, createdAt }) =>
+  ({ id, path, updatedAt, parentThreadId, cwd, createdAt });
+const sameUsageThread = (a, b) => a.id === b.id && a.path === b.path && a.updatedAt === b.updatedAt;
 const usageSettled = (thread, now) => thread.updatedAt * 1000 < now - USAGE_SETTLE_MS;
+
+// Global lists are invalidation hints only. Attribute usage exclusively via
+// the parent-scoped walk, which verifies every edge in the tree.
+async function changedUsageTrees(rpc, signal, reads, from) {
+  const known = new Map();
+  for (const [rootId, read] of reads) {
+    if (!read.session) continue;
+    known.set(rootId, { rootId });
+    for (const child of read.children) known.set(child.id, { rootId, child });
+  }
+  const changed = new Set();
+  if (!known.size) return changed;
+  let updates;
+  try {
+    updates = await listUsageHistory(rpc, signal, { sourceKinds: SUBAGENT_SOURCES }, from);
+  } catch (error) {
+    signal.throwIfAborted();
+    if (rpc.failure) throw error;
+    return; // Older server rejected the global query. Walk all trees.
+  }
+  const seen = new Set();
+  for (const row of updates) {
+    // Codex 0.179 supplies parentThreadId only on scoped queries.
+    const parent = row.parentThreadId ?? row.source?.subAgent?.thread_spawn?.parent_thread_id;
+    if (!parent) return; // Ignored filter or unverifiable lineage.
+    seen.add(row.id);
+    const prior = known.get(row.id);
+    const child = prior?.child;
+    if (child && child.parentThreadId === parent && sameUsageThread(child, row)) continue;
+    if (prior) changed.add(prior.rootId);
+    const ancestor = known.get(parent);
+    if (ancestor) changed.add(ancestor.rootId);
+  }
+  // An empty response cannot establish support when we know children exist.
+  for (const { child, rootId } of known.values()) {
+    if (!child) continue;
+    if (!updates.length) return;
+    if (child.updatedAt * 1000 >= from && !seen.has(child.id)) changed.add(rootId);
+  }
+  return changed;
+}
 
 async function usageSnapshot(host, thread, root, { descendants, unverified }, signal) {
   let { first, last, unreadable, unfinished } = root;
@@ -1079,71 +1126,101 @@ function incompleteUsage(thread, gap, place, earlier) {
 }
 
 export function createUsageReader(host, { ownerReadable, savedSessions } = {}) {
-  let cache = new Map();
+  let listing;
   const scans = new Map();
   async function collect(since, controller) {
     const { signal } = controller;
+    const now = Date.now(), previous = listing;
+    const warm = previous && previous.since <= since && now >= previous.started &&
+      now - previous.full < USAGE_RESCAN_MS;
+    // Even a narrow read refreshes the previous listing's entire tail.
+    const coverage = warm ? previous.since : since;
+    const from = warm ? Math.max(coverage, previous.before - USAGE_LOOKBACK_MS) : coverage;
+    const earlier = previous?.reads ?? new Map(), reads = new Map();
+    const sessions = [], unreadable = [];
+    let before = now;
     const rpc = new CodexRpc(host.spawn.bind(host));
     const stop = () => { void rpc.close().catch(() => {}); };
     signal.addEventListener("abort", stop, { once: true });
     try {
       signal.throwIfAborted();
       await rpc.open();
-      const threads = await listUsageHistory(rpc, signal, {}, since);
+      const threads = await listUsageHistory(rpc, signal, {}, from);
+      const changed = warm ? await changedUsageTrees(rpc, signal, earlier, from) : undefined;
       // Subagents contribute only through their parent, even if a Codex
       // version includes them in the top-level listing.
-      const roots = threads.filter((thread) => !thread.parentThreadId &&
+      const roots = threads.filter((thread) => thread.updatedAt * 1000 >= coverage && !thread.parentThreadId &&
         !thread.source?.subAgent && !thread.forkedFromId && !thread.attachedToThreadId);
-      const queue = [...new Map(roots.map((thread) => [thread.id, thread])).values()];
-      const earlier = cache, reads = new Map(), sessions = [], unreadable = [];
-      const now = Date.now();
+      const pending = new Map(roots.map((thread) => [thread.id, usageThread(thread)]));
+      if (warm) {
+        for (const [id, cached] of earlier) {
+          // A cached root older than the delta still needs a walk if a
+          // descendant changed. Roots absent from the relisted range expire.
+          if (cached.thread.updatedAt * 1000 < from && !pending.has(id)) pending.set(id, cached.thread);
+        }
+      }
+      const queue = pending.values();
       const worker = async () => {
-        for (let thread; (thread = queue.shift());) {
+        for (const thread of queue) {
           signal.throwIfAborted();
-          const stamp = JSON.stringify(usageStamp(thread));
           const cached = earlier.get(thread.id);
-          let root = cached?.stamp === stamp ? cached.root : undefined;
+          const inWindow = thread.updatedAt * 1000 >= since;
+          let root = cached && !cached.retry && sameUsageThread(cached.thread, thread) ? cached.root : undefined;
           if (!root) {
             root = await usageFile(host, thread, true, signal);
             if (root === undefined || root === OVERSIZED_ROLLOUT) {
+              before = Math.min(before, thread.updatedAt * 1000);
               const gap = root === OVERSIZED_ROLLOUT
                 ? "The rollout exceeds this Buzz build’s 50 MB file read limit" : "The rollout is unavailable";
-              if (cached?.root.owner && cached.path === thread.path) {
-                reads.set(thread.id, cached);
+              if (cached?.root.owner && cached.thread.path === thread.path) {
+                reads.set(thread.id, { ...cached, thread, retry: true });
+                if (!inWindow) continue;
                 sessions.push({ owner: cached.root.owner, session: incompleteUsage(thread, gap, cached.root.owner.place,
                   cached.session ?? { startedAt: cached.root.first, lastAt: cached.root.last,
                     observations: cached.root.observations }) });
-              } else unreadable.push({ thread, gap });
+              } else if (inWindow) unreadable.push({ thread, gap });
               continue;
             }
           }
           const settled = usageSettled(thread, now) && !root.unfinished && !root.unreadable && !root.pageReadFailed;
-          if (settled) reads.set(thread.id, { stamp, path: thread.path, root });
-          if (!root.owner || !root.last) continue;
-          const tree = await usageDescendants(rpc, signal, thread.id);
-          const treeStamp = JSON.stringify([tree.unverified, tree.descendants.map(usageStamp)]);
-          let session = cached?.stamp === stamp && cached.treeStamp === treeStamp ? cached.session : undefined;
-          if (!session) {
-            session = await usageSnapshot(host, thread, root, tree, signal);
-            if (settled && !session.gaps.length &&
-                tree.descendants.every((child) => usageSettled(child, now))) {
-              reads.set(thread.id, { stamp, path: thread.path, root, treeStamp, session });
-            }
-          } else {
-            reads.set(thread.id, cached);
+          if (!root.owner || !root.last) {
+            if (settled) reads.set(thread.id, { thread, root });
+            else before = Math.min(before, thread.updatedAt * 1000);
+            continue;
           }
-          if (session.lastAt >= since) sessions.push({ owner: root.owner, session });
+          // A complete, unchanged tree needs neither a scoped list nor file reads.
+          if (root === cached?.root && cached.session && changed && !changed.has(thread.id)) {
+            reads.set(thread.id, cached);
+            if (inWindow && cached.session.lastAt >= since) sessions.push({ owner: root.owner, session: cached.session });
+            continue;
+          }
+          const tree = await usageDescendants(rpc, signal, thread.id);
+          let session = cached?.root === root ? cached.session : undefined;
+          if (!session || tree.unverified || tree.descendants.length !== cached.children.length ||
+              tree.descendants.some((child, i) => !sameUsageThread(child, cached.children[i]))) {
+            session = await usageSnapshot(host, thread, root, tree, signal);
+          }
+          if (settled && !session.gaps.length && tree.descendants.every((child) => usageSettled(child, now))) {
+            reads.set(thread.id, { thread, root, children: tree.descendants.map(usageThread), session });
+          } else {
+            if (settled) reads.set(thread.id, { thread, root });
+            before = Math.min(before, thread.updatedAt * 1000);
+          }
+          if (inWindow && session.lastAt >= since) sessions.push({ owner: root.owner, session });
         }
       };
       await Promise.all(Array.from({ length: USAGE_READERS }, worker));
-      signal.throwIfAborted();
-      cache = reads;
-      return { sessions, unreadable };
-    } finally {
+    } catch (error) {
       controller.abort();
+      throw error;
+    } finally {
       signal.removeEventListener("abort", stop);
       await rpc.close();
     }
+    signal.throwIfAborted();
+    // A concurrent scan may have already replaced our base snapshot.
+    if (listing === previous) listing = { since: coverage, before, started: now, full: warm ? previous.full : now, reads };
+    return { sessions, unreadable };
   }
 
   return async (agent, { since, signal }) => {

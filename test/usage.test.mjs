@@ -46,8 +46,14 @@ function fixture(threads, rollouts, { list, read, open, ownerReadable = () => tr
             assert.equal(method, "thread/list");
             assert.deepEqual(params.modelProviders, []);
             assert.equal(params.useStateDbOnly, true);
-            const data = threads.filter((value) => value.parentThreadId === params.parentThreadId &&
-              Boolean(value.archived) === params.archived);
+            const global = params.sourceKinds && !params.parentThreadId;
+            const data = threads.filter((value) => Boolean(value.archived) === params.archived &&
+              (global ? value.parentThreadId : value.parentThreadId === params.parentThreadId))
+              .map((value) => {
+                if (!global) return value;
+                const { parentThreadId, ...child } = value;
+                return { ...child, source: { subAgent: { thread_spawn: { parent_thread_id: parentThreadId } } } };
+              });
             result = list ? await list(params, data, onStderr) : { data, nextCursor: null };
           }
           onStdout(JSON.stringify({ id, result }) + "\n");
@@ -396,6 +402,178 @@ test("the settle window rereads same-second activity and descendant changes inva
   assert.notEqual(updated.revision, recent.revision);
   assert.deepEqual(updated.observations.map(({ tokens }) => tokens.output), [2, 3]);
   assert.deepEqual(f.paths.slice(6), [child.path]);
+});
+
+const hour = 3600_000;
+const refresh = (f, from = since) => f.usage(agent, { since: from, signal: signal() });
+const lists = (f) => f.calls.filter(({ method }) => method === "thread/list").map(({ params }) => params);
+const walks = (f) => lists(f).map(({ parentThreadId }) => parentThreadId).filter(Boolean);
+function paged({ cursor }, data) {
+  const index = Number(cursor ?? 0);
+  const sorted = data.toSorted((a, b) => b.updatedAt - a.updatedAt);
+  return { data: sorted.slice(index, index + 1), nextCursor: index + 1 < data.length ? String(index + 1) : null };
+}
+
+test("warm reads stop at the boundary page and only walk roots with new or changed descendants", async (t) => {
+  const now = start + 5 * hour;
+  t.mock.method(Date, "now", () => now);
+  const roots = Array.from({ length: 10 }, (_, i) => thread("root-" + i, { updatedAt: start / 1000 + i }));
+  const child = thread("child", { parentThreadId: roots[0].id });
+  const nested = thread("nested", { parentThreadId: child.id, archived: true });
+  const rows = [...roots, child, nested];
+  const files = new Map(roots.map(({ path }) => [path, root(used({ output_tokens: 1 }))]));
+  files.set(child.path, file());
+  files.set(nested.path, file());
+  const f = fixture(rows, files, { list: paged });
+  const first = await refresh(f);
+  assert.equal(first.length, roots.length);
+  f.calls.length = f.paths.length = 0;
+  assert.deepEqual(await refresh(f), first);
+  assert.equal(lists(f).length, 4);
+  assert.deepEqual(walks(f), []);
+  assert.deepEqual(f.paths, []);
+
+  nested.updatedAt = now / 1000 - 5;
+  files.set(nested.path, file(used({ output_tokens: 3 }, { response_id: "nested" }, now - 5000)));
+  const [updated] = await refresh(f);
+  assert.deepEqual(updated.observations.map(({ tokens }) => tokens.output), [1, 3]);
+  assert.deepEqual(new Set(walks(f)), new Set([roots[0].id, child.id, nested.id]));
+  f.calls.length = f.paths.length = 0;
+  const added = thread("added", { parentThreadId: roots[1].id, updatedAt: now / 1000 - 3 });
+  rows.push(added);
+  files.set(added.path, file(used({ output_tokens: 7 }, { response_id: "added" }, now - 3000)));
+  const [next] = await refresh(f);
+  assert.equal(next.id, roots[1].id);
+  assert.deepEqual(next.observations.map(({ tokens }) => tokens.output), [1, 7]);
+  assert.deepEqual(f.paths, [added.path]);
+  assert.deepEqual(new Set(walks(f)), new Set([roots[1].id, added.id]));
+});
+
+for (const mode of ["rejected", "ignored", "empty"]) {
+  test(`scoped verification handles a global subagent query that was ${mode}`, async (t) => {
+    t.mock.method(Date, "now", () => start + hour);
+    const main = thread("root"), child = thread("child", { parentThreadId: main.id });
+    const files = new Map([[main.path, root()], [child.path, file()]]);
+    const f = fixture([main, child], files, { list(params, data) {
+      if (params.sourceKinds && !params.parentThreadId) {
+        if (mode === "rejected") throw new Error("unsupported filter");
+        return { data: mode === "empty" ? [] : [main] };
+      }
+      return { data };
+    } });
+    await refresh(f);
+    f.calls.length = 0;
+    child.updatedAt++;
+    files.set(child.path, file(used({ output_tokens: 4 })));
+    const [session] = await refresh(f);
+    assert.equal(session.observations[0].tokens.output, 4);
+    assert.ok(walks(f).includes(main.id));
+  });
+}
+
+test("narrow reads keep wider coverage, earlier windows and daily expiry force full walks", async (t) => {
+  let now = start + 48 * hour;
+  t.mock.method(Date, "now", () => now);
+  const old = thread("old"), recent = thread("recent", { updatedAt: (now - hour) / 1000 });
+  const files = new Map([[old.path, root()], [recent.path, root(used({}, {}, now - hour))]]);
+  const f = fixture([recent, old], files, { list: paged });
+  const wide = await refresh(f);
+  assert.equal(wide.length, 2);
+  f.paths.length = f.calls.length = 0;
+  assert.deepEqual(await refresh(f, now - 24 * hour), [wide[0]]);
+  now += 23 * hour;
+  assert.deepEqual(await refresh(f), wide);
+  assert.deepEqual(walks(f), []);
+  assert.deepEqual(f.paths, []);
+  now += hour;
+  assert.deepEqual(await refresh(f), wide);
+  assert.ok(walks(f).includes(old.id));
+  f.calls.length = 0;
+  assert.deepEqual(await refresh(f, since - hour), wide);
+  assert.ok(walks(f).includes(old.id));
+  assert.deepEqual(f.paths, []);
+});
+
+test("a delayed index update within the lookback and an old incomplete tree are both retried", async (t) => {
+  let now = start + 4 * hour;
+  t.mock.method(Date, "now", () => now);
+  const main = thread("root"), child = thread("child", { parentThreadId: main.id });
+  const recent = thread("recent", { updatedAt: now / 1000 - 5 });
+  const rows = [recent, main, child];
+  const files = new Map([[main.path, root()], [recent.path, root()]]);
+  const f = fixture(rows, files, { list: paged });
+  assert.ok((await refresh(f)).find(({ id }) => id === main.id).gaps.length);
+  files.set(child.path, file(used({ output_tokens: 6 })));
+  f.calls.length = 0;
+  assert.equal((await refresh(f))[0].observations[0].tokens.output, 6);
+  assert.ok(lists(f).some(({ cursor }) => cursor));
+  const delayed = thread("delayed", { updatedAt: now / 1000 - 60 });
+  rows.push(delayed);
+  files.set(delayed.path, root());
+  now += hour;
+  f.calls.length = 0;
+  assert.equal((await refresh(f)).length, 3);
+  assert.deepEqual(new Set(walks(f)), new Set([delayed.id]));
+});
+
+for (const mode of ["aborted", "failed"]) {
+  test(`${mode} scans leave the last successful watermark intact`, async (t) => {
+    let now = start + hour, interrupt = false;
+    t.mock.method(Date, "now", () => now);
+    const controller = new AbortController();
+    const older = thread("older");
+    const rows = [older], files = new Map([[older.path, root()]]);
+    const f = fixture(rows, files, { list(params, data) {
+      if (interrupt && params.cursor) {
+        if (mode === "aborted") controller.abort();
+        throw new Error("private diagnostic");
+      }
+      return paged(params, data);
+    } });
+    await refresh(f);
+    for (const [i, id] of ["first", "second"].entries()) {
+      const row = thread(id, { updatedAt: now / 1000 + i });
+      rows.push(row);
+      files.set(row.path, root());
+    }
+    now += 2 * hour;
+    interrupt = true;
+    await assert.rejects(f.usage(agent, { since, signal: controller.signal }),
+      mode === "aborted" ? { name: "AbortError" } : { message: "Could not read Codex with MCP usage." });
+    interrupt = false;
+    f.calls.length = 0;
+    assert.equal((await refresh(f)).length, 3);
+    assert.ok(!walks(f).includes(older.id));
+  });
+}
+
+test("an unverified parent and same-second child hold back the listing until the tree settles", async (t) => {
+  let now = start + 5 * hour;
+  t.mock.method(Date, "now", () => now);
+  const main = thread("root"), child = thread("child", { parentThreadId: main.id, updatedAt: now / 1000 });
+  const files = new Map([[main.path, root()], [child.path, file()]]);
+  const newer = thread("newer", { updatedAt: start / 1000 + 1 });
+  files.set(newer.path, root());
+  let verified = false;
+  const f = fixture([newer, main, child], files, { list(params, data) {
+    if (!verified && params.parentThreadId === main.id) return { data: [{ ...child, parentThreadId: null }] };
+    return paged(params, data);
+  } });
+  const first = await refresh(f);
+  assert.deepEqual(first.find(({ id }) => id === main.id).gaps, ["A subagent’s parent could not be verified"]);
+  verified = true;
+  f.calls.length = 0;
+  assert.deepEqual((await refresh(f)).find(({ id }) => id === main.id).gaps, []);
+  assert.ok(lists(f).some(({ cursor }) => cursor));
+  files.set(child.path, file(used({ output_tokens: 9 })));
+  now += 3000;
+  f.calls.length = 0;
+  assert.equal((await refresh(f))[0].observations[0].tokens.output, 9);
+  assert.ok(lists(f).some(({ cursor }) => cursor));
+  f.calls.length = 0;
+  await refresh(f);
+  assert.deepEqual(walks(f), []);
+  assert.ok(!lists(f).some(({ cursor }) => cursor));
 });
 
 test("all agents share the four-file limit and abort keeps outstanding reads in their slots", { timeout: 2000 }, async () => {
