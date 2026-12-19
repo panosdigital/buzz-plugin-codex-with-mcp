@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.6 — 2026-12-19
+
+- Cache settled Codex sessions and their subagent trees in memory so warm Usage and Attention refreshes skip re-reading unchanged history while still picking up new or missing subagent rollouts.
+
 ## 0.1.5 — 2026-12-19
 
 - Drop stale or superseded wakes cleanly before Codex starts a turn, without losing queued notes or posting error replies.
