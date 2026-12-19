@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.5 — 2026-12-19
+
+- Drop stale or superseded wakes cleanly before Codex starts a turn, without losing queued notes or posting error replies.
+- Keep Buzz workspace tools working in private chats on Buzz Desktop 1.0.22+.
+
 ## 0.1.4 — 2026-12-06
 
 - Switch conversations in Activity with Buzz’s native conversation picker.
