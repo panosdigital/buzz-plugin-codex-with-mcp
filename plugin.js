@@ -1752,6 +1752,7 @@ export class CodexMcpRuntime {
       const bridgeLost = () => transport.abort(new Error("The Buzz tool bridge closed."));
       const system = await this.kit.systemPrompt(delivery, {
         scope: config.scope, cwd, instructions: config.instructions,
+        ...(conversation ? { conversation } : {}),
       });
       check();
       let systemDigest;

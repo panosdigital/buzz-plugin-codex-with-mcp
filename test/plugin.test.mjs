@@ -775,6 +775,24 @@ test("a completed turn reuses the loaded Codex thread and Buzz bridge", async (t
   assert.equal(f.calls.filter((x) => x.method === "thread/unsubscribe").length, 1);
 });
 
+test("run builds the system prompt with the admitted conversation and agent settings", async (t) => {
+  const f = fixture();
+  t.after(() => f.runtime.dispose());
+  const conversation = { key: "channel/root", channel: "channel", root: "root", scope: "thread" };
+  f.kit.conversation = async () => conversation;
+  let received;
+  f.kit.systemPrompt = async (_delivery, options) => {
+    received = options;
+    return "Buzz prompt";
+  };
+  const config = settings({ scope: "thread", workspace: "~/project", instructions: "Review changes." });
+  await f.run(f.delivery({ config }));
+  assert.equal(received.conversation, conversation);
+  assert.equal(received.scope, config.scope);
+  assert.equal(received.cwd, "/home/test/project");
+  assert.equal(received.instructions, config.instructions);
+});
+
 test("workspace tools use the current conversation across threads, channels and warm turns", async (t) => {
   const f = fixture({ complete: false });
   t.after(() => f.runtime.dispose());
@@ -1348,6 +1366,31 @@ test("a pre-upgrade binding resumes and receives current context once", async (t
   assert.equal(Object.hasOwn(f.turns[1].message.params, "additionalContext"), false);
 });
 
+test("a saved thread receives the conversation-specific Session Model once on resume", async (t) => {
+  const f = fixture();
+  t.after(() => f.runtime.dispose());
+  const key = f.runtime.store.key("agent", "channel");
+  const scopeOnly = "Each thread gets its own independent session.";
+  f.kit.systemPrompt = async () => scopeOnly;
+  await f.run(f.delivery());
+  const saved = f.runtime.store.read(key);
+  assert.match(saved.systemDigest, /^[0-9a-f]{64}$/);
+  await f.runtime.retire("agent");
+
+  f.kit.systemPrompt = async (_delivery, { conversation }) =>
+    conversation ? "This session is one thread." : scopeOnly;
+  await f.run(f.delivery());
+  assert.equal(f.calls.find((call) => call.method === "thread/resume").params.threadId, saved.threadId);
+  assert.match(f.turns[1].message.params.additionalContext["buzz.context.0000"].value, /This session is one thread\.$/);
+  const updated = f.runtime.store.read(key).systemDigest;
+  assert.match(updated, /^[0-9a-f]{64}$/);
+  assert.notEqual(updated, saved.systemDigest);
+
+  await f.run(f.delivery());
+  assert.equal(Object.hasOwn(f.turns[2].message.params, "additionalContext"), false);
+  assert.equal(f.runtime.store.read(key).systemDigest, updated);
+});
+
 test("a saved conversation with history over the frame limit resumes without returning its turns", async () => {
   const f = fixture({ resumeTurns: [{ id: "old-turn", status: "completed", items: [
     { type: "userMessage", content: [{ type: "text", text: "x".repeat(4 * 1024 * 1024) }] },
@@ -1370,7 +1413,11 @@ test("standalone Attention executes through the registered handler without a sav
   const existing = f.runtime.store.key("agent", "channel");
   f.runtime.store.write(existing, { threadId: "existing", cwd: "/workspace" });
   const before = f.storage.getItem(existing);
-  let promptCalls = 0, toolContext;
+  let promptCalls = 0, toolContext, systemOptions;
+  f.kit.systemPrompt = async (_delivery, options) => {
+    systemOptions = options;
+    return "Buzz prompt";
+  };
   const tools = f.kit.tools;
   f.kit.tools = (agent, conversation, options) => {
     toolContext = { conversation, workspaceAccess: options.workspaceAccess };
@@ -1380,6 +1427,7 @@ test("standalone Attention executes through the registered handler without a sav
     prompt: async () => { promptCalls++; return "Inspect the fixture; use an explicit destination if reporting."; } });
   assert.deepEqual(result, { ok: true });
   assert.equal(promptCalls, 1);
+  assert.equal(Object.hasOwn(systemOptions, "conversation"), false);
   assert.deepEqual(toolContext, { conversation: undefined, workspaceAccess: true });
   assert.equal(f.calls.find((call) => call.method === "thread/start").params.ephemeral, true);
   assert.match(f.calls.find((call) => call.method === "thread/start").params.developerInstructions, /no default Buzz destination/);
