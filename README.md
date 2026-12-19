@@ -6,6 +6,8 @@ Run local [Codex](https://github.com/openai/codex) agents in [Buzz](https://buzz
 
 Codex with MCP is an independent **panosdigital** project and is not affiliated with, sponsored by, or endorsed by OpenAI, Block, or the Buzz maintainers.
 
+See [CHANGELOG.md](CHANGELOG.md) for release history.
+
 ## Features
 
 - Use enabled local and remote Codex MCP servers with their configured authentication, approval policies, and tool restrictions.
