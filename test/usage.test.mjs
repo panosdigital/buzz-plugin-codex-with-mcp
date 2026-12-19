@@ -104,12 +104,36 @@ test("saved Buzz conversations report per-request models, known counts and a rev
     startedAt: start, lastAt: start + 800, gaps: [],
     observations: [
       { requestId: "r1", at: start + 500, model: "request-model", tokens: { input: 50, output: 9, cacheRead: 40, cacheWrite: 10 } },
-      { requestId: "r2", at: start + 600, model: "turn-model", tokens: { output: 0, cacheRead: 20 } },
-      { at: start + 700, model: "turn-model", tokens: { cacheWrite: 0 } },
+      { requestId: "r2", at: start + 600, model: "turn-model", tokens: { prompt: 80, output: 0, cacheRead: 20 } },
+      { at: start + 700, model: "turn-model", tokens: { prompt: 10, cacheWrite: 0 } },
     ],
   });
   assert.equal(revision, createHash("sha256").update(JSON.stringify(session)).digest("hex"));
   assert.ok(f.processes.every(({ ended }) => ended));
+});
+
+test("usage preserves prompt totals when cache counts are incomplete and omits unknown totals", async () => {
+  const main = thread("root");
+  const records = [
+    { input_tokens: 40, cache_write_input_tokens: 8 },
+    { input_tokens: 20 },
+    { input_tokens: 0, cached_input_tokens: 0 },
+    { input_tokens: 12, cached_input_tokens: 3, cache_write_input_tokens: -1 },
+    { cached_input_tokens: 5, cache_write_input_tokens: 2 },
+    { input_tokens: -1, output_tokens: 4 },
+    { input_tokens: 5, cached_input_tokens: 4, cache_write_input_tokens: 2 },
+  ].map((usage, i) => used(usage, { response_id: `r${i}` }));
+  const f = fixture([main], new Map([[main.path, root(...records)]]));
+  const [session] = await refresh(f);
+  assert.deepEqual(session.observations.map(({ tokens }) => tokens), [
+    { prompt: 40, cacheWrite: 8 },
+    { prompt: 20 },
+    { prompt: 0, cacheRead: 0 },
+    { prompt: 12, cacheRead: 3 },
+    { cacheRead: 5, cacheWrite: 2 },
+    { output: 4 },
+    { input: 0, cacheRead: 4, cacheWrite: 2 },
+  ]);
 });
 
 test("ownership needs the exact developer pubkey and first Codex with MCP routing envelope", async () => {
@@ -385,17 +409,19 @@ test("the settle window rereads same-second activity and descendant changes inva
   t.mock.method(Date, "now", () => now);
   const child = thread("child", { parentThreadId: "root" });
   const main = thread("root");
-  const rollouts = new Map([[main.path, root(used({ output_tokens: 1 }))], [child.path, file()]]);
+  const rollouts = new Map([[main.path, root(used({ input_tokens: 1, output_tokens: 2 }))], [child.path, file()]]);
   const f = fixture([main, child], rollouts);
   const read = async () => (await f.usage(agent, { since, signal: signal() }))[0];
   const first = await read();
-  rollouts.set(main.path, root(used({ output_tokens: 2 })));
+  rollouts.set(main.path, root(used({ input_tokens: 2, output_tokens: 2 })));
   const recent = await read();
   assert.notEqual(recent.revision, first.revision);
   now += 2000;
   assert.equal((await read()).revision, recent.revision);
   assert.equal(f.paths.length, 6);
-  assert.equal((await read()).revision, recent.revision);
+  const warm = await read();
+  assert.equal(warm.revision, recent.revision);
+  assert.deepEqual(warm.observations[0].tokens, { prompt: 2, output: 2 });
   assert.equal(f.paths.length, 6);
   child.updatedAt++;
   rollouts.set(child.path, file(used({ output_tokens: 3 }, { response_id: "r2" })));

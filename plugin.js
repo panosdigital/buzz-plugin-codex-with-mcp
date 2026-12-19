@@ -844,12 +844,13 @@ function usageTokens(usage) {
   const cacheRead = duration(usage.cached_input_tokens);
   const cacheWrite = duration(usage.cache_write_input_tokens);
   const output = duration(usage.output_tokens);
-  // Codex includes both cache counts in input_tokens. If either is unknown,
-  // the uncached input is unknown too.
+  // Codex includes both cache counts in input_tokens. Keep the prompt total
+  // when either count is unknown and uncached input cannot be derived.
   const input = total !== undefined && cacheRead !== undefined && cacheWrite !== undefined
     ? Math.max(0, total - cacheRead - cacheWrite) : undefined;
   return {
     ...(input !== undefined && { input }),
+    ...(input === undefined && total !== undefined && { prompt: total }),
     ...(output !== undefined && { output }),
     ...(cacheRead !== undefined && { cacheRead }),
     ...(cacheWrite !== undefined && { cacheWrite }),
