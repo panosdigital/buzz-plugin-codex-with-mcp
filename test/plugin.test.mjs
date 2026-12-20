@@ -112,6 +112,7 @@ function settingsView(f, ui) {
     control: (agent, place, action) => registered.sessionControls.run(agent, place, action),
     models: (agent) => registered.models(agent),
     run: (delivery) => registered.run(delivery),
+    credentialsRenewed: (listener) => registered.credentialsRenewed(listener),
     runOnce: (turn) => registered.runOnce(turn),
     all,
     runEffects() { for (const effect of effects.splice(0)) effect(); },
@@ -291,7 +292,7 @@ function fixture({ complete = true, fail, interceptTurnStart, holdThreadWrite, f
       activity = pending;
       delivery.workingUntil?.(pending);
     } });
-    await activity;
+    return activity;
   };
   return { runtime, host, kit, storage, calls, processes, bridges, replies, prompts, turns,
     delivery, started, run, agents, updateAgents, agentListeners, get restores() { return restores; }, get acknowledged() { return acknowledged; } };
@@ -1692,11 +1693,15 @@ for (const action of ["signal", "retire", "dispose"]) {
 }
 
 test("an unwanted standalone prompt starts no thread or model, and standalone errors have no implicit publication", async () => {
-  const f = fixture();
-  assert.deepEqual(await f.runtime.runOnce({ delivery: f.delivery(), key: "timer", signal: new AbortController().signal,
-    prompt: async () => undefined }), { ok: true });
-  assert.equal(f.calls.some((call) => ["thread/start", "turn/start"].includes(call.method)), false);
-  assert.equal(f.processes[0].ended, true);
+  for (const account of [undefined, { account: null, requiresOpenaiAuth: true }]) {
+    const f = fixture({ account });
+    let prompts = 0;
+    assert.deepEqual(await f.runtime.runOnce({ delivery: f.delivery(), key: "timer", signal: new AbortController().signal,
+      prompt: async () => { prompts++; return undefined; } }), { ok: true });
+    assert.equal(prompts, 1);
+    assert.equal(f.calls.some((call) => ["thread/start", "turn/start"].includes(call.method)), false);
+    assert.equal(f.processes[0].ended, true);
+  }
   const failed = fixture({ fail: "turn/start" });
   assert.deepEqual(await failed.runtime.runOnce({ delivery: failed.delivery(), key: "timer", signal: new AbortController().signal,
     prompt: async () => "Fixture" }), { ok: false, error: "Fixture failure" });
@@ -2051,6 +2056,179 @@ for (const throwing of [false, true]) {
     assert.equal(f.replies[0].options.notifyOwner, true);
   });
 }
+
+const refusedKey = { message: JSON.stringify({ error: { code: "invalid_api_key",
+  type: "invalid_request_error", message: "Incorrect API key provided: private-fixture" } }), codexErrorInfo: "other" };
+const expiredLogin = { message: "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again." };
+
+test("auth setup reports only Codex sign-out and redacts provider errors", async () => {
+  for (const options of [
+    { account: { account: null, requiresOpenaiAuth: true } },
+    { fail: "account/read", failure: expiredLogin },
+    { fail: "thread/start", failure: refusedKey },
+    { fail: "turn/start", failure: { message: "Missing bearer or basic authentication in header" } },
+  ]) {
+    const f = fixture(options);
+    const result = await f.run(f.delivery());
+    assert.deepEqual(result, { ok: false, error: result.error, signedOut: true });
+    assert.match(result.error, /codex login/);
+    assert.match(f.replies[0].text, /resume/);
+    assert.doesNotMatch(JSON.stringify([result, f.replies]), /private-fixture/);
+    assert.ok(f.processes[0].ended);
+  }
+});
+
+test("auth completion invalidates warm conversations and returns explicit success after retry", async (t) => {
+  const f = fixture({ complete: false });
+  t.after(() => f.runtime.dispose());
+  for (const [i, conversation] of ["first", "second", "first", "second"].entries()) {
+    const work = f.run(f.delivery({ conversation }));
+    await f.started(i + 1);
+    if (i === 2) {
+      f.turns[i].reject({ message: "unexpected status 401 Unauthorized: Unknown error, url: private-fixture",
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 401 } } });
+      const outcome = await work;
+      assert.equal(outcome.signedOut, true);
+      assert.doesNotMatch(outcome.error, /private-fixture/);
+      assert.ok(f.processes.every((process) => process.ended));
+    } else {
+      await f.turns[i].finish();
+      assert.deepEqual(await work, { ok: true });
+    }
+  }
+  assert.equal(f.processes.length, 3);
+});
+
+test("auth ignores conflicting limits, model, transport, tool and custom provider failures", async () => {
+  for (const failure of [
+    { ...refusedKey, code: 429 }, { ...refusedKey, data: { code: "insufficient_quota" } },
+    { ...refusedKey, codexErrorInfo: "modelNotFound" }, { ...expiredLogin, codexErrorInfo: "rateLimitExceeded" },
+    { message: "MCP tool failed: Incorrect API key provided" }, { message: "HTTP 400" },
+    { message: "HTTP 500" }, { message: "connection lost", additionalDetails: expiredLogin.message },
+  ]) {
+    const f = fixture({ fail: "thread/start", failure });
+    await assert.rejects(f.run(f.delivery()));
+  }
+  const f = fixture({ account: { account: null, requiresOpenaiAuth: false }, fail: "turn/start", failure: refusedKey });
+  await assert.rejects(f.run(f.delivery()));
+});
+
+test("auth redacts custom provider failures without offering Codex resume", async () => {
+  const account = { account: null, requiresOpenaiAuth: false };
+  const safe = "Check your model provider credentials and try again.";
+  for (const failure of [
+    { message: "unexpected status 401 Unauthorized: Invalid API key, url: https://example.invalid/model?key=private-fixture",
+      codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 401 } } },
+    { message: JSON.stringify({ error: { code: "invalid_api_key", message: "private-fixture" } }), codexErrorInfo: "other" },
+  ]) {
+    for (const fail of ["turn/start", undefined]) {
+      const f = fixture({ account, fail, failure, complete: false });
+      const rejected = assert.rejects(f.run(f.delivery()), { message: safe });
+      if (!fail) {
+        await f.started(1);
+        f.turns[0].reject(failure);
+      }
+      await rejected;
+      assert.deepEqual(f.replies, [{ text: `Codex with MCP could not finish: ${safe}`, options: { notifyOwner: true } }]);
+    }
+  }
+});
+
+test("auth respects Stop, stale wakes, published final replies and standalone turns", async () => {
+  for (const stop of [true, false]) {
+    const f = fixture({ complete: false });
+    let interrupt;
+    const running = f.run(f.delivery({ interruptible(callback) { interrupt = callback; } }));
+    await f.started(1);
+    if (!stop) await f.turns[0].callTool({ id: 90, method: "tools/call",
+      params: { name: "send", arguments: { text: "Done", final: true } } });
+    f.turns[0].reject(refusedKey);
+    if (stop) await interrupt();
+    assert.deepEqual(await running, stop ? { ok: true, stopped: true } : { ok: true });
+    await f.processes[0].exited;
+    assert.deepEqual(f.replies, []);
+  }
+  const f = fixture({ failure: expiredLogin, fail({ method }) {
+    if (method !== "thread/start") return false;
+    wake.invalidate();
+    return true;
+  } });
+  const wake = guardedDelivery(f);
+  assert.deepEqual(await f.run(wake.delivery), { ok: true, undelivered: true });
+  const once = fixture({ fail: "turn/start", failure: refusedKey });
+  const result = await once.runtime.runOnce({ delivery: once.delivery(), key: "timer",
+    signal: new AbortController().signal, prompt: async () => "Standalone" });
+  assert.deepEqual(result, { ok: false, error: result.error });
+  assert.deepEqual(once.replies, []);
+});
+
+test("auth renewal probes only while subscribed, dedupes focus and polling, and retires warm sessions", async (t) => {
+  const account = { account: { type: "apiKey" }, requiresOpenaiAuth: true };
+  let fail = false, focus, tick, count = 0;
+  const f = fixture({ account, fail: ({ method }) => fail && method === "account/read" });
+  const view = settingsView(f);
+  const saved = { addEventListener: globalThis.addEventListener, removeEventListener: globalThis.removeEventListener,
+    setInterval, clearInterval };
+  t.after(() => Object.assign(globalThis, saved));
+  globalThis.addEventListener = (name, fn) => { if (name === "focus") focus = fn; };
+  globalThis.removeEventListener = (name, fn) => { if (name === "focus" && focus === fn) focus = undefined; };
+  globalThis.setInterval = (fn) => tick = fn;
+  globalThis.clearInterval = (fn) => { if (tick === fn) tick = undefined; };
+  assert.equal(f.processes.length, 0);
+  let activity;
+  await view.run(f.delivery({ workingUntil(p) { activity = p; } }));
+  await activity;
+  assert.equal(f.processes.length, 1);
+  assert.equal(tick, undefined);
+  const off = view.credentialsRenewed(() => count++);
+  await new Promise(setImmediate);
+  account.account.planType = "plus";
+  await focus();
+  account.account = null;
+  await tick();
+  fail = true;
+  account.account = { type: "apiKey" };
+  await focus();
+  assert.equal(count, 0);
+  fail = false;
+  await tick();
+  await focus();
+  assert.equal(count, 1);
+  assert.equal(f.processes[0].ended, true);
+  assert.ok(f.processes.slice(1).every((p) => p.ended && !("makeRoom" in p.options)));
+  off();
+  assert.equal(focus, undefined);
+  assert.equal(tick, undefined);
+  view.credentialsRenewed(() => count++);
+  await view.dispose();
+  assert.equal(focus, undefined);
+  assert.equal(tick, undefined);
+  assert.equal(count, 1);
+});
+
+test("auth expired completion survives a failed notice and an older host without renewal hooks", async () => {
+  const f = fixture({ complete: false });
+  f.kit.reply = async () => { throw new Error("offline"); };
+  const work = f.run(f.delivery());
+  await f.started(1);
+  f.turns[0].reject({ ...expiredLogin, codexErrorInfo: "unauthorized" });
+  assert.equal((await work).signedOut, true);
+  assert.equal(f.processes.length, 1);
+  assert.equal(f.processes[0].ended, true);
+});
+
+test("auth restoration between missing account and subscription is observed once", async () => {
+  const account = { account: null, requiresOpenaiAuth: true };
+  const f = fixture({ account });
+  assert.equal((await f.run(f.delivery())).signedOut, true);
+  account.account = { type: "chatgpt", email: "restored@example.test" };
+  let count = 0;
+  const off = f.runtime.credentialsRenewed(() => count++);
+  await new Promise(setImmediate);
+  off();
+  assert.equal(count, 1);
+  await f.runtime.dispose();
+});
 
 test("model picker uses the override rejected by thread/start and keeps private RPC data out of replies", async () => {
   const f = fixture({ fail: "thread/start", failure: { code: -32602, message: "Invalid selection",

@@ -93,6 +93,8 @@ The plugin stores session IDs, workspace, prompt cursor, and optional conversati
 
 ## Limitations and troubleshooting
 
+- **Signed-out mentions** — Sign in with `codex login` or update your API key. Buzz 1.0.21+ can offer to resume an interrupted mention. While Buzz has mentions waiting, the plugin checks the local Codex account on focus and once a minute. A replacement key or a fresh login to the same account can look unchanged. A later successful turn from the same agent also lets Buzz offer to resume. On older builds, repeat the mention after signing in.
+
 - **Unsupported Buzz features:** Protected agents, execution targets, voice, and Compact are unsupported.
 - **Usage dashboard:** Reads indexed local Codex conversations, including archives and conversations cleared with **New session**, while Codex retains their history. Standalone Attention turns are ephemeral and have no saved usage history. Token fields omitted by Codex stay unknown.
   - Conversation titles and links appear only when Buzz confirms the owner can read the channel. Desktop builds with paged file reads process large rollouts in chunks; on builds with a 50 MB file limit, verified oversized conversations are marked incomplete and unverified ones are excluded. If the owner loses channel access while Usage stays open and a refresh reads an incomplete rollout or omits the session, Buzz Desktop’s in-memory merge can keep showing the previous title and link until a complete refresh or reload.

@@ -297,8 +297,49 @@ function modelUnavailable(failure, model) {
     reason === "is not supported when using codex with a chatgpt account";
 }
 
-function codexFailure(failure, fallback, attemptedModel) {
+class SignedOut extends Error {
+  constructor(missing = false) {
+    super("Sign in again with `codex login` on this computer or update your Codex API key. " +
+      "Buzz 1.0.21+ can offer to resume interrupted mentions after sign-in.");
+    this.missing = missing;
+  }
+}
+
+function authFailure(failure) {
+  let message = text(failure.message).trim(), body;
+  if (message.startsWith("{")) {
+    try { body = JSON.parse(message); } catch { return false; }
+    message = text(body?.detail ?? body?.error?.message).trim();
+  }
+  // Only inspect Codex RPC and model response fields. A tool can itself
+  // report 401, and additionalDetails may contain unrelated service errors.
+  let auth = false;
+  for (const source of [failure, failure.data, failure.data?.error, body, body?.error]) {
+    if (!source) continue;
+    const { codexErrorInfo: info, code, type, status, statusCode, httpStatusCode } = source;
+    if (info?.httpConnectionFailed?.httpStatusCode === 401 || info === "unauthorized") auth = true;
+    else if (info != null && !["other", "badRequest"].includes(info)) return false;
+    if ([code, status, statusCode, httpStatusCode].some((value) => Number(value) > 401)) return false;
+    for (const value of [code, type]) {
+      if (typeof value !== "string" || ["invalid_request_error", "401", "400"].includes(value)) continue;
+      if (!/^(?:invalid_api_key|token_expired|refresh_token_(?:expired|reused|invalidated)|authentication_error)$/.test(value)) return false;
+      auth = true;
+    }
+  }
+  const reason = message.split(", url:")[0];
+  if (/quota|rate[_ -]?limit|usage[_ -]?limit|too many requests|\bmodel\b|\bmcp\b|\btool\b|\b(?:429|5\d\d)\b/i.test(reason)) return false;
+  return auth || /^(?:Missing bearer or basic authentication\b|Incorrect API key provided\b|Your access token could not be refreshed\b[^.\n]*\. Please (?:log out and )?sign in again\b)/i.test(message);
+}
+
+function codexFailure(failure, fallback, attemptedModel, checkAuth) {
+  const auth = failure && authFailure(failure);
+  if (checkAuth && auth) return new SignedOut();
   const message = failure?.message || fallback;
+  // A custom provider cannot renew through Codex login. Its failure can
+  // still contain credentials in a URL or in the provider response body.
+  if (auth || failure?.codexErrorInfo?.httpConnectionFailed?.httpStatusCode === 401 ||
+      /(?:Incorrect|Invalid) API key|Missing bearer or basic authentication|\b401 Unauthorized\b/i.test(message))
+    return new Error("Check your model provider credentials and try again.");
   const model = text(attemptedModel).trim();
   return model && failure && modelUnavailable(failure, model)
     ? new ModelUnavailable(message, model) : new Error(message);
@@ -368,7 +409,7 @@ export class CodexRpc {
           if (!waiter) continue;
           this.pending.delete(message.id);
           clearTimeout(waiter.timer);
-          if (message.error) waiter.reject(codexFailure(message.error, "Codex request failed.", waiter.model));
+          if (message.error) waiter.reject(codexFailure(message.error, "Codex request failed.", waiter.model, waiter.checkAuth));
           else waiter.resolve(message.result);
         } else if (message.id != null && message.method) {
           // Never approve an action on behalf of an absent human.
@@ -424,7 +465,9 @@ export class CodexRpc {
         reject(new Error(`Codex ${method} timed out.`));
       }, timeoutMs);
       const model = ["thread/start", "thread/resume", "turn/start"].includes(method) ? params.model : undefined;
-      const request = { resolve, reject, timer, beforeWrite, model };
+      const checkAuth = ["account/read", "thread/start", "thread/resume", "turn/start"].includes(method) &&
+        this.requiresOpenaiAuth !== false;
+      const request = { resolve, reject, timer, beforeWrite, model, checkAuth };
       this.pending.set(id, request);
       void this.send({ id, method, params }, request).catch((error) => {
         clearTimeout(timer);
@@ -1398,10 +1441,71 @@ export class CodexMcpRuntime {
     this.connections = new Map();
     this.idle = new Map();
     this.idleWaiters = new Set();
+    this.authGeneration = 0;
+    this.renewals = new Set();
     this.modelCatalogs = new Map();
     this.modelCatalogController = new AbortController();
     this.disposed = false;
     this.offProcessLimit = host.onProcessLimit?.(() => this.stopIdle());
+  }
+
+  invalidateCredentials() {
+    this.authGeneration++;
+    for (const key of this.idle.keys()) this.closeIdle(key);
+  }
+
+  credentialsRenewed(listener) {
+    if (this.disposed) return () => {};
+    const notify = () => listener();
+    this.renewals.add(notify);
+    if (this.renewals.size === 1) {
+      // A refused key may still appear configured. Only a known missing
+      // account or a change since the first successful read proves a transition.
+      this.knownLogin = this.missingAccount ? null : undefined;
+      let active;
+      const poll = async () => {
+        if (active || this.stopPolling !== stop) return;
+        const rpc = active = new CodexRpc(this.host.spawn.bind(this.host), {}, 10_000);
+        const generation = this.authGeneration;
+        try {
+          await rpc.open();
+          const result = await rpc.request("account/read", { refreshToken: false });
+          if (this.stopPolling !== stop || generation !== this.authGeneration ||
+              result?.requiresOpenaiAuth !== true) return;
+          const { account } = result;
+          if (account !== null && !["chatgpt", "apiKey"].includes(account?.type)) return;
+          // Plan and workspace metadata can change without a new login.
+          const now = account && stableJson([account.type, account.email]);
+          const changed = now && this.knownLogin !== undefined && now !== this.knownLogin;
+          this.knownLogin = now;
+          this.missingAccount = !now;
+          if (changed) {
+            this.invalidateCredentials();
+            for (const renew of [...this.renewals]) {
+              if (this.renewals.has(renew)) renew();
+            }
+          }
+        } catch { /* An unavailable probe says nothing about credentials. */ }
+        finally {
+          await rpc.close().catch(() => {});
+          active = undefined;
+        }
+      };
+      const timer = setInterval(poll, 60_000);
+      timer.unref?.();
+      const stop = this.stopPolling = () => {
+        this.stopPolling = undefined;
+        this.knownLogin = undefined;
+        clearInterval(timer);
+        globalThis.removeEventListener?.("focus", poll);
+        return active?.close().catch(() => {});
+      };
+      globalThis.addEventListener?.("focus", poll);
+      void poll();
+    }
+    return () => {
+      if (this.renewals.delete(notify) && !this.renewals.size) this.stopPolling?.();
+    };
   }
 
   async models(agent) {
@@ -1573,7 +1677,7 @@ export class CodexMcpRuntime {
     const expiresAt = Math.min(Date.now() + IDLE_PROCESS_MS, rpc.openedAt + MAX_PROCESS_AGE_MS);
     for (;;) {
       const remaining = expiresAt - Date.now();
-      if (this.disposed || signal.aborted || rpc.failure || entry.bridgeClosed || remaining <= 0)
+      if (entry.generation !== this.authGeneration || this.disposed || signal.aborted || rpc.failure || entry.bridgeClosed || remaining <= 0)
         return false;
       if (this.idle.size < MAX_IDLE_PROCESSES) {
         const close = () => { void this.closeIdle(key)?.catch(() => {}); };
@@ -1591,6 +1695,7 @@ export class CodexMcpRuntime {
   async executionConfig(rpc, cwd, config, tools, check) {
     const account = await rpc.request("account/read", { refreshToken: false });
     check();
+    rpc.requiresOpenaiAuth = account.requiresOpenaiAuth;
     const { config: normalized } = await rpc.request("config/read", { cwd });
     check();
     const catalog = tools && rpc.supportsTurnMetadata ? await readBuzzCatalog(tools) : undefined;
@@ -1657,14 +1762,16 @@ export class CodexMcpRuntime {
     });
     this.changed();
     const settled = (async () => {
-      try { await running; }
+      try { return await running ?? { ok: true }; }
       catch (error) {
         if (error.cleanupFailure) {
           await this.kit.reply(delivery.agent, conversation,
             `Codex with MCP cleanup needs attention: ${error.message}`, { notifyOwner: true }).catch(() => {});
           throw error;
         }
-        if (!signal.aborted || signal.reason?.name !== "AbortError") throw error;
+        if (signal.aborted && signal.reason?.name === "AbortError") return { ok: true, stopped: true };
+        if (error instanceof SignedOut) return { ok: false, error: error.message, signedOut: true };
+        throw error;
       }
       finally {
         this.jobs.delete(job);
@@ -1770,7 +1877,7 @@ export class CodexMcpRuntime {
       const bridgeLost = () => transport.abort(new Error("The Buzz tool bridge closed."));
       const openFresh = async () => {
         check();
-        entry = { agent: delivery.agent.key, key, cwd, sandbox: config.sandbox, onBridgeClosed: bridgeLost,
+        entry = { generation: this.authGeneration, agent: delivery.agent.key, key, cwd, sandbox: config.sandbox, onBridgeClosed: bridgeLost,
           rpc: new CodexRpc(this.host.spawn.bind(this.host), { cwd }) };
         await this.openBridge(entry);
         check();
@@ -1812,7 +1919,7 @@ export class CodexMcpRuntime {
         if (final) {
           if (result?.result && !result.result.isError && !result.error) {
             finalSent = true;
-            if (!signal.aborted) answered();
+            if (!signal.aborted) answered({ ok: true });
           } else finalSendFailed = true;
         }
         return result;
@@ -1842,6 +1949,8 @@ export class CodexMcpRuntime {
         check();
       }
       const load = async ({ account, normalized, signature, catalog: toolsList }) => {
+        // A standalone prompt may have no work and need no sign-in.
+        if (account.account === null && account.requiresOpenaiAuth === true) throw new SignedOut(true);
         if (!account.account && account.requiresOpenaiAuth !== false)
           throw new Error("Sign into your local Codex CLI, then try this agent again.");
         if (!entry.bridge) {
@@ -1923,7 +2032,8 @@ export class CodexMcpRuntime {
           live.turnId = undefined;
           if (event.turn?.status === "completed") resolveTurn();
           else rejectTurn(codexFailure(event.turn?.error, `Codex turn ${event.turn?.status ?? "failed"}.`,
-            event.turn?.status === "failed" ? params.model : undefined));
+            event.turn?.status === "failed" ? params.model : undefined,
+            event.turn?.status === "failed" && rpc.requiresOpenaiAuth !== false));
         }
       });
       const params = turnParams(opened, prompt.text, updateContext ? system : undefined);
@@ -1968,9 +2078,14 @@ export class CodexMcpRuntime {
       if (!handedOff && (problem === dropped || stale())) {
         droppedBeforeHandoff = true;
         if (conversation) delivery.ignored?.();
-        return;
+        return { ok: true, undelivered: true };
       }
       const error = asError(signal.aborted ? signal.reason : problem);
+      if (error instanceof SignedOut) {
+        this.missingAccount = error.missing;
+        if (error.missing) this.knownLogin = null;
+        this.invalidateCredentials();
+      }
       if (conversation && !stopSignal.aborted) {
         // Buzz can still finish an admitted final send after the transport
         // exits. Reads cannot change whether a retry reply is needed.
@@ -1983,7 +2098,11 @@ export class CodexMcpRuntime {
             if (error.model.length <= 200) options.modelUnavailable = error.model;
             reason = "The selected model is unavailable. Choose another model in the agent’s settings and try again.";
           }
-          await this.kit.reply(delivery.agent, conversation, `Codex with MCP could not finish: ${reason}`, options);
+          try {
+            await this.kit.reply(delivery.agent, conversation, `Codex with MCP could not finish: ${reason}`, options);
+          } catch (replyError) {
+            if (!(error instanceof SignedOut)) throw replyError;
+          }
         }
       }
       throw error;
@@ -2055,6 +2174,8 @@ export class CodexMcpRuntime {
   }
   async dispose() {
     this.disposed = true;
+    this.renewals.clear();
+    const polling = this.stopPolling?.();
     this.offProcessLimit?.();
     this.offProcessLimit = undefined;
     const catalogs = Promise.allSettled([...this.modelCatalogs.values()].map((entry) => entry.ready));
@@ -2063,6 +2184,7 @@ export class CodexMcpRuntime {
     try { await this.retire(); }
     finally {
       await catalogs;
+      await polling;
       this.listeners.clear();
     }
   }
@@ -2563,6 +2685,7 @@ export function apply(ctx) {
     timeoutMs: 30 * 60_000,
     supportsGuardedWake: true,
     resumes: true,
+    credentialsRenewed: (listener) => runtime.credentialsRenewed(listener),
     protectionUnavailable: "This plugin does not implement protected-agent containment.",
     models: (agent) => runtime.models(agent),
     usage: createUsageReader(ctx.host, {
