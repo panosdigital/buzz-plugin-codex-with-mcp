@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.7 — 2026-12-20
+
+- Configure device-wide and per-agent environment variables in Buzz Desktop 1.0.22+’s native **Environment variables** settings (adds the `agentEnv` host grant on upgrade; older Buzz builds fall back cleanly).
+- Buzz Desktop 1.0.21+ can offer to resume interrupted mentions after you sign back into Codex.
+- Cooperate with Buzz’s shared process limit on Buzz Desktop 1.0.22+ by making room for foreground mentions and yielding idle warm Codex processes when another harness needs a slot.
+- Show Buzz’s inline model picker in chat when an agent’s configured model is retired or unavailable on Buzz Desktop 1.0.22+.
+- Pass the active conversation to Buzz’s system prompt builder so session framing matches the composer instruction preview.
+- Preserve total prompt token counts in Usage reporting when a rollout omits cache counts, fixing estimated costs and cache-hit rates on Buzz Desktop 1.0.22+.
+
 ## 0.1.6 — 2026-12-19
 
 - Cache settled Codex sessions and their subagent trees in memory so warm Usage and Attention refreshes skip re-reading unchanged history while still picking up new or missing subagent rollouts.
