@@ -28,7 +28,9 @@ function fixture(threads, rollouts, { list, read, open, ownerReadable = () => tr
   userAgent = "buzz_codex_mcp/0.179.0 (fixture)" } = {}) {
   const calls = [], paths = [], processes = [];
   const host = {
-    async spawn(id, { onStdout, onStderr, makeRoom }) {
+    async spawn(id, { onStdout, onStderr, makeRoom, secrets, envAgent }) {
+      assert.equal(secrets, undefined);
+      assert.equal(envAgent, undefined);
       assert.equal(id, "codex");
       assert.equal(makeRoom, undefined, "Usage refreshes cannot evict other harnesses");
       const { promise: exited, resolve } = deferred();

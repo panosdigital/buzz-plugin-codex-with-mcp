@@ -1,4 +1,5 @@
 import test from "node:test";
+import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { CodexRpc, CodexMcpRuntime, SessionStore, BRIDGE_NAME, settings, threadParams, readModelCatalog,
   modelChoices, changeModel, withSyncedSettings, readTranscript, transcriptItem, transcriptInline, transcriptBlocks,
@@ -341,6 +342,8 @@ test("model discovery paginates, returns only picker metadata and closes Codex w
   const resolve = f.host.resolveDirectory;
   f.host.resolveDirectory = (path, options) => { assert.deepEqual(options, { create: false }); return resolve(path); };
   const catalog = await readModelCatalog(f.host, "~/.buzz");
+  assert.deepEqual(f.processes[0].options.secrets, ["agent-env"]);
+  assert.equal(f.processes[0].options.envAgent, undefined);
   assert.deepEqual(catalog.models.map((model) => model.value), ["sol", "fast"]);
   assert.equal(catalog.defaultModel, "sol");
   assert.equal(catalog.defaultEffort, "high");
@@ -552,6 +555,10 @@ test("process limit excludes catalog, transcript, conversation wakes and standal
   }
   assert.equal(f.processes.length, 6);
   for (const { options } of f.processes) assert.equal(options.makeRoom, undefined);
+  for (const { options } of f.processes.slice(-2)) {
+    assert.deepEqual(options.secrets, ["agent-env"]);
+    assert.equal(options.envAgent, "agent");
+  }
 });
 
 test("a wake invalidated during conversation lookup never joins the lane", async () => {
@@ -1234,6 +1241,73 @@ function delayIdleClose(f, index = 0) {
     release() { exited.resolve(); closed.resolve(); },
   };
 }
+
+test("agent environment grant applies only to codex", async () => {
+  const manifest = JSON.parse(await readFile(new URL("../manifest.json", import.meta.url), "utf8"));
+  assert.deepEqual(manifest.host.processes, [{ id: "codex", program: "codex", args: ["app-server"], agentEnv: true }]);
+});
+
+test("agent environments isolate warm turns and catalogs until an individual restart", async (t) => {
+  const f = fixture({ modelPages: [{ data: [{ model: "test" }] }] });
+  t.after(() => f.runtime.dispose());
+  const a = { key: "a@home", pubkey: "a", place: "here", type: "digital.panos.buzz-plugin-codex-with-mcp/codex-mcp" };
+  const b = { ...a, key: "b@home", pubkey: "b" };
+  const run = (agent) => f.run(f.delivery({ agent }));
+  for (const agent of [a, b, a, b]) await run(agent);
+  await Promise.all([a, b, a].map((agent) => f.runtime.models(agent)));
+  assert.deepEqual(f.processes.map((p) => p.options.envAgent), ["a", "b", "a", "b"]);
+  await f.runtime.retire(a.key);
+  assert.equal(f.processes[0].ended, true);
+  assert.equal(f.processes[1].ended, false);
+  for (const agent of [b, a]) {
+    await f.runtime.models(agent);
+    await run(agent);
+  }
+  assert.deepEqual(f.processes.map((p) => p.options.envAgent), ["a", "b", "a", "b", "a", "a"]);
+  for (const { options } of f.processes) assert.deepEqual(options.secrets, ["agent-env"]);
+});
+
+test("older Buzz refuses agent-env before launch and retries preserve mention admission", async (t) => {
+  const f = roomFixture({ modelPages: [{ data: [{ model: "test" }] }] });
+  t.after(() => f.runtime.dispose());
+  const spawn = f.host.spawn, attempts = [];
+  f.host.spawn = async (id, options) => {
+    attempts.push(options);
+    if (options.secrets) throw "That secret is not available to this process";
+    return spawn(id, options);
+  };
+  await f.run(f.delivery());
+  await f.runtime.models(f.delivery().agent);
+  await readModelCatalog(f.host, "~/.buzz");
+  const off = f.runtime.credentialsRenewed(() => {});
+  await new Promise(setImmediate);
+  off();
+  assert.equal(attempts.length, 8);
+  assert.ok(attempts[0].makeRoom.signal);
+  for (let i = 0; i < attempts.length; i += 2) {
+    const { secrets, envAgent, ...rest } = attempts[i];
+    assert.deepEqual(secrets, ["agent-env"]);
+    assert.equal(envAgent, i >= 4 ? undefined : "agent");
+    assert.deepEqual(attempts[i + 1], rest);
+  }
+});
+
+test("agent environment fallback stops on cancellation and surfaces ownership refusals", async () => {
+  const f = fixture(), controller = new AbortController();
+  let calls = 0;
+  f.host.spawn = async () => {
+    calls++;
+    controller.abort();
+    throw "That secret is not available to this process";
+  };
+  await assert.rejects(readModelCatalog(f.host, "~/.buzz", controller.signal));
+  assert.equal(calls, 1);
+  const refusal = "That agent can't have environment variables of its own";
+  f.host.spawn = async () => { calls++; throw refusal; };
+  await assert.rejects(f.runtime.models(f.delivery().agent), (error) => error === refusal);
+  assert.equal(calls, 2);
+  await f.runtime.dispose();
+});
 
 function roomFixture(options) {
   const callbacks = [];
@@ -2196,6 +2270,10 @@ test("auth renewal probes only while subscribed, dedupes focus and polling, and 
   assert.equal(count, 1);
   assert.equal(f.processes[0].ended, true);
   assert.ok(f.processes.slice(1).every((p) => p.ended && !("makeRoom" in p.options)));
+  for (const { options } of f.processes.slice(1)) {
+    assert.deepEqual(options.secrets, ["agent-env"]);
+    assert.equal(options.envAgent, undefined);
+  }
   off();
   assert.equal(focus, undefined);
   assert.equal(tick, undefined);
@@ -3087,6 +3165,8 @@ Request: "Show the result"
   assert.equal(f.processes.length, 0, "the host owns transcript scheduling when its viewer is available");
   const signal = new AbortController().signal;
   const { turns, more } = await panel.read(signal);
+  assert.deepEqual(f.processes[0].options.secrets, ["agent-env"]);
+  assert.equal(f.processes[0].options.envAgent, agent.pubkey);
   assert.equal(more, false);
   const [old, latest] = turns;
   assert.equal(old.newSession, true);
@@ -3392,6 +3472,21 @@ test("the registered Settings tab exposes runtime fields and host management wit
     view.runEffects();
     assert.equal(f.processes.length, 0, "opening runtime settings must not query the model catalog");
   } finally { await view.dispose(); }
+});
+
+test("settings discovery scopes saved agents and excludes protected previews", async (t) => {
+  const f = fixture({ modelPages: [{ data: [{ model: "test" }] }] });
+  const view = settingsView(f);
+  t.after(() => view.dispose());
+  const agent = { ...f.delivery().agent, config: settings() };
+  const settingsHost = { pendingSave: async () => {} };
+  for (const props of [{ agent }, { agent, settingsHost }, { agent: { ...agent, protection: {} }, settingsHost }]) {
+    view.remount({ ...props, settingsSection: "identity" });
+    view.runEffects();
+    await new Promise(setImmediate);
+  }
+  assert.deepEqual(f.processes.map((p) => p.options.envAgent), ["agent", undefined]);
+  for (const { options } of f.processes) assert.deepEqual(options.secrets, ["agent-env"]);
 });
 
 test("Identity and creation retain their fields, and saving runtime scope preserves hidden settings", async () => {

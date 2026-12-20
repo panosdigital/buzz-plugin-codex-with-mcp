@@ -84,8 +84,11 @@ MCP servers have their own execution and service permissions. Restricting Codex�
 The manifest requests:
 
 - **Process access:** launch the locally installed `codex app-server`.
+- **Environment variables:** Buzz Desktop 1.0.22+ asks for a one-time permission review on upgrade. Set device defaults in Buzz and overrides in the agent’s **Environment variables** editor. Codex and commands it runs can read these values. Older builds hide the editor and launch without Buzz’s saved variables.
 - **File access:** resolve the workspace and read files for host-authorized operations such as attachments.
 - **MCP access:** serve a loopback Buzz bridge bound to the admitted agent and conversation.
+
+Saving affects new processes. Choose **Restart agent** after editing one agent or **Restart agents** after changing device defaults to replace warm processes. Refresh the model list if it was already open.
 
 Buzz authorizes and signs its own operations; the plugin does not pass a private Buzz signing key to Codex. Its host-bound Buzz tool catalog is approved at the Codex layer while Buzz enforces the agent’s identity and permissions. External MCP approval policies, enabled state, transports, and tool filters are preserved. The internal server name `buzz_codex_mcp` is reserved.
 

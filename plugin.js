@@ -345,6 +345,15 @@ function codexFailure(failure, fallback, attemptedModel, checkAuth) {
     ? new ModelUnavailable(message, model) : new Error(message);
 }
 
+function environment(agent) {
+  // Creation and login probes have no agent identity. Usage bypasses this
+  // helper entirely because its scan is shared across agents.
+  if (!agent) return { secrets: ["agent-env"] };
+  if (agent.protection || (agent.place && agent.place !== "here") ||
+      (agent.type && agent.type !== "digital.panos.buzz-plugin-codex-with-mcp/codex-mcp")) return {};
+  return { secrets: ["agent-env"], ...(agent.pubkey && { envAgent: agent.pubkey }) };
+}
+
 export class CodexRpc {
   constructor(spawn, options = {}, requestTimeoutMs = 45_000) {
     this.spawn = spawn;
@@ -359,13 +368,25 @@ export class CodexRpc {
 
   async open(makeRoom) {
     this.openedAt = Date.now();
-    this.process = await this.spawn("codex", {
+    const options = {
       ...this.options,
       ...(makeRoom ? { makeRoom } : {}),
       onStdout: (chunk) => this.read(chunk),
       // stderr can contain server credentials. Do not retain it or publish it.
       onStderr: () => {},
-    });
+    };
+    try {
+      this.process = await this.spawn("codex", options);
+    } catch (error) {
+      // Through Buzz 1.0.21 the native host refuses external agent-env
+      // before launching. Surface ownership, process limit and other failures.
+      if (error !== "That secret is not available to this process" ||
+          options.secrets?.length !== 1 || options.secrets[0] !== "agent-env") throw error;
+      if (this.closing) throw this.failure;
+      makeRoom?.signal.throwIfAborted();
+      const { secrets, envAgent, ...legacy } = options;
+      this.process = await this.spawn("codex", legacy);
+    }
     void this.process.exited.then(
       (code) => this.fail(new Error(`Codex exited (${code ?? "signal"}). Check local Codex and MCP configuration.`)),
       () => this.fail(new Error("The Codex process failed.")),
@@ -507,7 +528,7 @@ export class CodexRpc {
   }
 }
 
-export async function readModelCatalog(host, workspace, signal = new AbortController().signal) {
+export async function readModelCatalog(host, workspace, signal = new AbortController().signal, agent) {
   let rpc;
   const stop = () => { void rpc?.close().catch(() => {}); };
   signal.addEventListener("abort", stop, { once: true });
@@ -516,7 +537,7 @@ export async function readModelCatalog(host, workspace, signal = new AbortContro
     signal.throwIfAborted();
     const cwd = await host.resolveDirectory(workspace.trim(), { create: false });
     signal.throwIfAborted();
-    rpc = new CodexRpc(host.spawn.bind(host), { cwd });
+    rpc = new CodexRpc(host.spawn.bind(host), { cwd, ...environment(agent) });
     await rpc.open();
     const { config } = await rpc.request("config/read", { cwd });
     const models = new Map(), cursors = new Set();
@@ -821,14 +842,14 @@ function hostTranscriptTurns(history, saved, previous) {
   });
 }
 
-async function readThreadHistory(host, saved, { signal = new AbortController().signal, native, held } = {}) {
+async function readThreadHistory(host, saved, { signal = new AbortController().signal, native, held, agent } = {}) {
   const anchor = held?.at(-1);
   if (held && anchor?.sessionId !== saved.threadId) return;
   let rpc;
   const stop = () => { void rpc?.close().catch(() => {}); };
   const open = async () => {
     signal.throwIfAborted();
-    rpc = new CodexRpc(host.spawn.bind(host), { cwd: saved.cwd });
+    rpc = new CodexRpc(host.spawn.bind(host), { cwd: saved.cwd, ...environment(agent) });
     await rpc.open();
     signal.throwIfAborted();
   };
@@ -1465,7 +1486,7 @@ export class CodexMcpRuntime {
       let active;
       const poll = async () => {
         if (active || this.stopPolling !== stop) return;
-        const rpc = active = new CodexRpc(this.host.spawn.bind(this.host), {}, 10_000);
+        const rpc = active = new CodexRpc(this.host.spawn.bind(this.host), environment(), 10_000);
         const generation = this.authGeneration;
         try {
           await rpc.open();
@@ -1518,18 +1539,21 @@ export class CodexMcpRuntime {
     for (const [path, entry] of this.modelCatalogs) {
       if (entry.expiresAt <= now) this.modelCatalogs.delete(path);
     }
-    let entry = this.modelCatalogs.get(workspace);
+    const key = JSON.stringify([agent.key, agent.pubkey, workspace]);
+    let entry = this.modelCatalogs.get(key);
     if (!entry) {
       // Composer discovery and delivery validation can ask for the same catalog.
-      const ready = readModelCatalog(this.host, workspace, signal);
-      entry = { ready, expiresAt: Infinity };
-      this.modelCatalogs.set(workspace, entry);
+      const controller = new AbortController();
+      const ready = readModelCatalog(this.host, workspace, AbortSignal.any([signal, controller.signal]), agent);
+      entry = { ready, agent: agent.key, controller, expiresAt: Infinity };
+      this.modelCatalogs.set(key, entry);
       void ready.then(
         () => { entry.expiresAt = Date.now() + MODEL_CATALOG_TTL_MS; },
-        () => { this.modelCatalogs.delete(workspace); },
+        () => { if (this.modelCatalogs.get(key) === entry) this.modelCatalogs.delete(key); },
       );
     }
     const catalog = await entry.ready;
+    entry.controller.signal.throwIfAborted();
     signal.throwIfAborted();
     const current = config.model || catalog.defaultModel;
     const model = catalog.models.find((option) => option.value === current);
@@ -1719,8 +1743,8 @@ export class CodexMcpRuntime {
     return result;
   }
 
-  transcript(saved, signal) {
-    return this.readHistory(saved, { signal });
+  transcript(saved, signal, agent) {
+    return this.readHistory(saved, { signal, agent });
   }
 
   async run(delivery) {
@@ -1878,7 +1902,7 @@ export class CodexMcpRuntime {
       const openFresh = async () => {
         check();
         entry = { generation: this.authGeneration, agent: delivery.agent.key, key, cwd, sandbox: config.sandbox, onBridgeClosed: bridgeLost,
-          rpc: new CodexRpc(this.host.spawn.bind(this.host), { cwd }) };
+          rpc: new CodexRpc(this.host.spawn.bind(this.host), { cwd, ...environment(delivery.agent) }) };
         await this.openBridge(entry);
         check();
         // Anchored wakes also have conversations. Only a mention waits for room,
@@ -2163,6 +2187,11 @@ export class CodexMcpRuntime {
     this.changed();
   }
   async retire(agent) {
+    for (const [key, entry] of this.modelCatalogs) {
+      if (agent !== undefined && entry.agent !== agent) continue;
+      this.modelCatalogs.delete(key);
+      entry.controller.abort();
+    }
     const jobs = [...this.jobs].filter((job) => agent === undefined || job.agent === agent);
     for (const job of jobs) job.controller.abort(new DOMException("Agent stopped.", "AbortError"));
     const closing = [...this.idle].filter(([, idle]) => agent === undefined || idle.agent === agent)
@@ -2243,7 +2272,7 @@ function components(React, host, runtime, ui) {
     type: "button", "data-buzz-ui": "", className: "buzz-button",
     "data-variant": "subtle", "data-size": "sm", ...props,
   }, h("span", { className: "buzz-button-label" }, text));
-  function useCatalog(workspace, enabled) {
+  function useCatalog(workspace, enabled, agent) {
     const [path, setPath] = React.useState(workspace);
     const [revision, setRevision] = React.useState(0);
     const [catalog, setCatalog] = React.useState({ models: [], defaultModel: "", defaultEffort: "", loading: true, error: "" });
@@ -2251,22 +2280,22 @@ function components(React, host, runtime, ui) {
       if (!enabled) return;
       const controller = new AbortController();
       setCatalog((previous) => ({ ...previous, loading: true, error: "" }));
-      void readModelCatalog(host, path, controller.signal).then((result) => {
+      void readModelCatalog(host, path, controller.signal, agent).then((result) => {
         if (!controller.signal.aborted) setCatalog({ ...result, loading: false, error: "" });
       }, () => {
         if (!controller.signal.aborted) setCatalog((previous) => ({ ...previous, loading: false,
           error: "Could not load models. Check the workspace path and local Codex connection, then retry." }));
       });
       return () => controller.abort();
-    }, [path, revision, enabled]);
+    }, [path, revision, enabled, agent?.key, agent?.pubkey, agent?.type, agent?.place, !!agent?.protection]);
     return { ...catalog, workspaceChanged: () => setPath(workspace.trim()), refresh: () => {
       setPath(workspace.trim()); setRevision((previous) => previous + 1);
     } };
   }
-  function Fields({ config, onChange, disabled, harnessControl, section }) {
+  function Fields({ agent, config, onChange, disabled, harnessControl, section }) {
     const id = React.useId();
     const identity = section !== "runtime", execution = section !== "identity";
-    const catalog = useCatalog(config.workspace, identity);
+    const catalog = useCatalog(config.workspace, identity && !agent?.protection, agent);
     const choices = modelChoices(catalog, config);
     const update = (name) => (event) => onChange({ ...config, [name]: event.target.value });
     const select = (name, title, options, { disabled: unavailable = disabled, onChange: choose = update(name) } = {}) => {
@@ -2367,7 +2396,9 @@ function components(React, host, runtime, ui) {
       await editor.save(agent.config, (next) => settingsHost?.pendingSave ? settingsHost.pendingSave(next) : save(next));
     };
     return h("form", { "data-buzz-ui": "", onSubmit: submit, style: { display: "grid", minWidth: 0, gap: "var(--space-6)" } },
-      h(Fields, { config: draft, onChange: (draft) => editor.update({ draft }), disabled: busy, section: settingsSection,
+      h(Fields, { key: settingsHost?.pendingSave ? "pending" : agent.key,
+        agent: settingsHost?.pendingSave && !agent.protection ? undefined : agent,
+        config: draft, onChange: (draft) => editor.update({ draft }), disabled: busy, section: settingsSection,
         harnessControl: settingsSection !== "runtime" ? settingsHost?.typeControl?.(dirty) : undefined }),
       error && h("p", { role: "alert", className: "buzz-field-error" }, error),
       h("div", { style: { display: "flex", justifyContent: "flex-end", flexWrap: "wrap", gap: "var(--space-2)" } },
@@ -2419,7 +2450,7 @@ function components(React, host, runtime, ui) {
     const previous = React.useRef([]);
     const read = async (signal, held) => {
       if (selected.problem) throw new Error(selected.problem);
-      const history = await runtime.readHistory(selected, { signal, native: true, held });
+      const history = await runtime.readHistory(selected, { signal, native: true, held, agent });
       signal.throwIfAborted();
       if (!history) return;
       const turns = hostTranscriptTurns(history, selected, held ?? previous.current);
@@ -2563,7 +2594,7 @@ function components(React, host, runtime, ui) {
           setRead((previous) => ({ key: readKey, busy: true, data: previous?.key === readKey ? previous.data : undefined }));
           try {
             if (selected.problem) throw new Error(selected.problem);
-            const data = await runtime.transcript(selected, controller.signal);
+            const data = await runtime.transcript(selected, controller.signal, agent);
             if (!controller.signal.aborted) setRead({ key: readKey, data });
           } catch {
             if (!controller.signal.aborted) setRead((previous) => ({ ...previous, key: readKey, busy: false,
