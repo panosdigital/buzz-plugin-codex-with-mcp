@@ -367,12 +367,18 @@ try {
   await cleanTerminals(rpc, thread.id);
   await rpc.close();
   const values = new Map(), fallbacks = [], activity = [];
+  let stopIdle, lastRoomSignal;
   let bridgeClosed = false;
   let runtimeBridges = 0;
   const instructionMarker = "Current instruction marker at the end.";
   let system = "Current instructions and team memory. " + "🐝".repeat(2500) + instructionMarker;
   runtime = new CodexMcpRuntime({
-    spawn: nativeSpawn, resolveDirectory: async () => temporaryDirectory,
+    onProcessLimit(callback) { stopIdle = callback; return () => { stopIdle = undefined; }; },
+    spawn(id, options) {
+      lastRoomSignal = options.makeRoom?.signal;
+      return nativeSpawn(id, options);
+    },
+    resolveDirectory: async () => temporaryDirectory,
     serveMcp: async (handler, options) => {
       assert.equal(options.sharedSession, true);
       bridgeClosed = false;
@@ -438,6 +444,7 @@ try {
   assert.ok(published.includes("runtime-final-ok"));
   await Promise.all(activity);
   assert.equal(runtime.jobs.size, 1, "the post-reply turn stays tracked while its model response is held");
+  assert.equal(await stopIdle(), false, "an early final reply does not make the process idle");
   assert.equal(bridgeClosed, false, "the final tool result must reach Codex before bridge teardown");
   const remaining = [...runtime.jobs][0].done;
   releaseFollowUp();
@@ -593,6 +600,17 @@ try {
       "the new Buzz tool must work both immediately after refresh and on a warm follow-up");
   }
   console.log("PASS: adding a Buzz tool refreshed the saved thread's catalog once, and the tool worked on the next warm turn.");
+  const beforeEviction = nativeSpawns, afterEviction = [];
+  assert.equal(await stopIdle(), true);
+  assert.equal(bridgeClosed, true);
+  assert.equal(await stopIdle(), false);
+  await runtime.run({ agent: contextAgent, config: contextAgent.config, trigger: { type: "mention" },
+    signal: AbortSignal.timeout(20_000), workingUntil: (activity) => { afterEviction.push(activity); } });
+  await Promise.all(afterEviction);
+  assert.equal(lastRoomSignal?.aborted, false);
+  assert.equal(nativeSpawns, beforeEviction + 1);
+  assert.equal(turnStarts.at(-1).threadId, catalogThreadId);
+  console.log("PASS: process limit eviction closed the warm bridge and the next mention resumed the saved thread.");
   let expectedSpawns = nativeSpawns;
   for (const failure of [
     { status: 404, body: { error: { code: "model_not_found", type: "invalid_request_error", message: "Provider rejection" } } },

@@ -129,7 +129,7 @@ function withToolCatalog(invoke, catalog = []) {
 }
 
 function fixture({ complete = true, fail, interceptTurnStart, holdThreadWrite, finalSend = false, normalized = {}, resolved = {},
-  failure = { message: "Fixture failure" },
+  failure = { message: "Fixture failure" }, onProcessLimit,
   modelPages = [], turnPages = [], itemPages = {}, resumeTurns = [],
   account = { account: { type: "chatgpt" } }, version = "0.172.0" } = {}) {
   const storage = new MemoryStorage();
@@ -137,6 +137,7 @@ function fixture({ complete = true, fail, interceptTurnStart, holdThreadWrite, f
   const starts = new Map();
   let restores = 0, acknowledged = 0;
   const host = {
+    onProcessLimit,
     resolveDirectory: async (path) => path.replace(/^~\//, "/home/test/"),
     readFile: async () => new Uint8Array([1]),
     serveMcp: async (handler) => {
@@ -272,6 +273,7 @@ function fixture({ complete = true, fail, interceptTurnStart, holdThreadWrite, f
   };
   const runtime = new CodexMcpRuntime(host, kit, storage);
   const delivery = (overrides = {}) => ({
+    trigger: { type: "mention" },
     agent: { key: "agent", name: "Tester", pubkey: "agent", owner: "owner", relay: "wss://example.org" },
     signal: new AbortController().signal, config: settings(),
     acknowledged() { acknowledged++; }, ...overrides,
@@ -460,6 +462,7 @@ function guardedDelivery(f, overrides) {
   const events = [];
   let current = true;
   const delivery = f.delivery({
+    trigger: { type: "plugin" },
     current: () => current,
     ignored() { events.push("ignored"); },
     accepted() { events.push("accepted"); },
@@ -468,6 +471,87 @@ function guardedDelivery(f, overrides) {
   });
   return { delivery, events, invalidate() { current = false; } };
 }
+
+test("process limit on an older host preserves refusal and permits a later mention", async (t) => {
+  const f = fixture();
+  t.after(() => f.runtime.dispose());
+  const spawn = f.host.spawn;
+  f.host.spawn = async () => { throw "Too many processes are running"; };
+  await assert.rejects(f.run(f.delivery()), /Too many processes are running/);
+  assert.match(f.replies[0].text, /Too many processes are running/);
+  assert.equal(f.bridges[0].closeCount, 1);
+  f.host.spawn = spawn;
+  await f.run(f.delivery());
+  assert.equal(f.acknowledged, 1);
+});
+
+test("process limit lets a mention request room and preserves the refusal when no slot opens", async (t) => {
+  const f = roomFixture();
+  t.after(() => f.runtime.dispose());
+  const spawn = f.host.spawn;
+  let spare = true, requests = 0;
+  f.host.spawn = async (id, options) => {
+    if (options.makeRoom) {
+      options.makeRoom.signal.throwIfAborted();
+      requests++;
+      if (spare) {
+        spare = false;
+        return spawn(id, options);
+      }
+    }
+    throw "Too many processes are running";
+  };
+  await f.run(f.delivery());
+  await assert.rejects(f.run(f.delivery({ conversation: "other" })), /Too many processes are running/);
+  assert.equal(requests, 2);
+  assert.equal(f.bridges[1].closeCount, 1);
+  assert.equal(f.processes[0].ended, false);
+});
+
+for (const action of ["Stop", "retire", "dispose", "bridge loss"]) {
+  test(`process limit wait ends on ${action}, independently of the mention admission deadline`, async (t) => {
+    const f = roomFixture(), entered = deferred(), deadline = new AbortController();
+    t.after(() => f.runtime.dispose());
+    f.host.spawn = async (_id, options) => {
+      const signal = options.makeRoom?.signal;
+      entered.resolve(signal);
+      if (!signal) throw "Too many processes are running";
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    };
+    let stop;
+    const running = f.run(f.delivery({ signal: deadline.signal, interruptible: (fn) => { stop = fn; } }));
+    const signal = await entered.promise;
+    if (!signal) await running; // Surface the host refusal before testing cancellation.
+    const result = action === "bridge loss" ? assert.rejects(running, /Buzz tool bridge closed/) : running;
+    deadline.abort();
+    assert.equal(signal?.aborted, false);
+    if (action === "Stop") await stop();
+    if (action === "retire") await f.runtime.retire("agent");
+    if (action === "dispose") await f.runtime.dispose();
+    if (action === "bridge loss") await f.bridges[0].close();
+    assert.equal(signal.aborted, true);
+    await result;
+    assert.equal(f.bridges[0].closeCount, 1);
+    assert.equal(f.replies.length, action === "bridge loss" ? 1 : 0);
+    assert.equal(f.acknowledged, 0);
+  });
+}
+
+test("process limit excludes catalog, transcript, conversation wakes and standalone work", async (t) => {
+  const f = roomFixture({ modelPages: [{ data: [{ model: "test" }] }] });
+  t.after(() => f.runtime.dispose());
+  await f.runtime.models({ config: {} });
+  await readTranscript(f.host, { threadId: "saved", cwd: "/workspace" });
+  await f.run(guardedDelivery(f).delivery);
+  await f.run(f.delivery({ conversation: "anchored", trigger: { type: "attention" } }));
+  for (const type of ["timer", "watch"]) {
+    const result = await f.runtime.runOnce({ delivery: f.delivery({ trigger: { type } }),
+      key: type, signal: new AbortController().signal, prompt: async () => "check" });
+    assert.deepEqual(result, { ok: true });
+  }
+  assert.equal(f.processes.length, 6);
+  for (const { options } of f.processes) assert.equal(options.makeRoom, undefined);
+});
 
 test("a wake invalidated during conversation lookup never joins the lane", async () => {
   const f = fixture(), wake = guardedDelivery(f), lookup = deferred();
@@ -976,6 +1060,9 @@ test("a warm bridge lost during prompt preparation resumes fresh with the same p
   assert.equal(f.restores, 0);
   assert.equal(f.turns.length, 2);
   assert.equal(f.calls.filter(({ method }) => method === "thread/resume").length, 1);
+  const [first, replacement] = f.processes.map((p) => p.options.makeRoom.signal);
+  assert.notEqual(replacement, first);
+  assert.equal(replacement.aborted, false);
   assert.equal(f.bridges[1].closeCount, 0);
 });
 
@@ -1146,6 +1233,130 @@ function delayIdleClose(f, index = 0) {
     release() { exited.resolve(); closed.resolve(); },
   };
 }
+
+function roomFixture(options) {
+  const callbacks = [];
+  let removed = 0;
+  const f = fixture({ ...options, onProcessLimit(callback) {
+    callbacks.push(callback);
+    return () => { removed++; };
+  } });
+  return Object.assign(f, { callbacks, removed: () => removed, requestRoom: () => callbacks[0]() });
+}
+
+test("process limit skips active turns and follows the idle pool's return order", async (t) => {
+  const f = roomFixture({ complete: false });
+  t.after(() => f.runtime.dispose());
+  assert.equal(f.callbacks.length, 1);
+  assert.equal(await f.requestRoom(), false);
+  for (const [i, conversation] of ["first", "second", "first", "active"].entries()) {
+    const running = f.run(f.delivery({ conversation }));
+    await f.started(i + 1);
+    if (conversation === "active") {
+      assert.equal(await f.requestRoom(), true);
+      assert.deepEqual(f.processes.map((p) => p.ended), [false, true, false]);
+      assert.equal(await f.requestRoom(), true);
+      assert.equal(await f.requestRoom(), false);
+      assert.deepEqual(f.processes.map((p) => p.ended), [true, true, false]);
+    }
+    await f.turns[i].finish();
+    await running;
+  }
+  assert.equal(f.callbacks.length, 1);
+});
+
+test("process limit skips a follow-up admitted before it takes its warm process", async (t) => {
+  const f = roomFixture(), entered = deferred(), release = deferred();
+  t.after(async () => { release.resolve(); await f.runtime.dispose(); });
+  await f.run(f.delivery());
+  const resolve = f.host.resolveDirectory;
+  f.host.resolveDirectory = async (path) => { entered.resolve(); await release.promise; return resolve(path); };
+  const followUp = f.run(f.delivery());
+  await entered.promise;
+  assert.equal(await f.requestRoom(), false);
+  release.resolve();
+  await followUp;
+  assert.equal(f.processes.length, 1);
+  assert.equal(f.turns.length, 2);
+});
+
+test("process limit reserves the conversation through bridge closure then resumes with a new signal", async (t) => {
+  const f = roomFixture();
+  await f.run(f.delivery());
+  const gate = delayIdleClose(f);
+  t.after(async () => { gate.release(); await f.runtime.dispose(); });
+  let released = false;
+  const yielding = f.requestRoom().then((result) => { released = true; return result; });
+  await Promise.all([gate.processClosing, gate.bridgeClosing]);
+  assert.equal(await f.requestRoom(), false);
+  const followUp = f.run(f.delivery({ trigger: { type: "mention", resumed: true } }));
+  gate.releaseProcess();
+  await f.processes[0].exited;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(released, false);
+  assert.equal(f.processes.length, 1);
+  gate.releaseBridge();
+  assert.equal(await yielding, true);
+  await followUp;
+  assert.equal(f.calls.find((call) => call.method === "thread/resume").params.threadId, "thread-1");
+  assert.equal(f.processes.length, 2);
+  const [first, next] = f.processes.map((p) => p.options.makeRoom.signal);
+  assert.notEqual(first, next);
+  assert.equal(next.aborted, false);
+});
+
+test("simultaneous process limit requests reserve distinct slots and wake a pending admission on exit", async (t) => {
+  const f = roomFixture();
+  for (const conversation of ["first", "second"]) await f.run(f.delivery({ conversation }));
+  const first = delayIdleClose(f), second = delayIdleClose(f, 1);
+  t.after(async () => { first.release(); second.release(); await f.runtime.dispose(); });
+  const one = f.requestRoom(), two = f.requestRoom();
+  assert.equal(await f.requestRoom(), false);
+  await Promise.all([first.processClosing, second.processClosing]);
+  const third = f.run(f.delivery({ conversation: "third" }));
+  await f.started(3);
+  second.releaseBridge();
+  await f.bridges[1].closed;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.runtime.idleWaiters.size, 1);
+  assert.equal(f.runtime.idle.size, 2);
+  second.releaseProcess();
+  assert.equal(await two, true);
+  await third;
+  assert.equal(f.runtime.idleWaiters.size, 0);
+  assert.equal(f.runtime.idle.size, 2);
+  first.release();
+  assert.equal(await one, true);
+  assert.deepEqual(f.bridges.map((b) => b.closeCount), [1, 1, 0]);
+});
+
+test("a failed process limit eviction rejects without taking another idle process", async (t) => {
+  const f = roomFixture();
+  t.after(() => f.runtime.dispose());
+  for (const conversation of ["first", "second"]) await f.run(f.delivery({ conversation }));
+  const close = f.bridges[0].close;
+  f.bridges[0].close = async () => { await close(); throw new Error("Bridge failed"); };
+  await assert.rejects(f.requestRoom(), /Bridge failed/);
+  assert.deepEqual(f.processes.map((p) => p.ended), [true, false]);
+  assert.equal(f.runtime.idle.size, 1);
+});
+
+test("retire and dispose join process limit eviction and unregister once", async (t) => {
+  const f = roomFixture();
+  await f.run(f.delivery());
+  const gate = delayIdleClose(f);
+  t.after(async () => { gate.release(); await f.runtime.dispose(); });
+  const yielding = f.requestRoom();
+  await gate.bridgeClosing;
+  const retired = f.runtime.retire("agent"), disposed = f.runtime.dispose();
+  assert.equal(f.removed(), 1);
+  assert.equal(await f.requestRoom(), false);
+  gate.release();
+  assert.equal(await yielding, true);
+  await Promise.all([retired, disposed, f.runtime.dispose()]);
+  assert.equal(f.removed(), 1);
+  assert.equal(f.bridges[0].closeCount, 1);
+});
 
 test("concurrent completions wait for both eviction handles and recheck capacity", async (t) => {
   const f = fixture();

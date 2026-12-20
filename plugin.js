@@ -316,10 +316,11 @@ export class CodexRpc {
     this.writes = Promise.resolve();
   }
 
-  async open() {
+  async open(makeRoom) {
     this.openedAt = Date.now();
     this.process = await this.spawn("codex", {
       ...this.options,
+      ...(makeRoom ? { makeRoom } : {}),
       onStdout: (chunk) => this.read(chunk),
       // stderr can contain server credentials. Do not retain it or publish it.
       onStderr: () => {},
@@ -1400,6 +1401,7 @@ export class CodexMcpRuntime {
     this.modelCatalogs = new Map();
     this.modelCatalogController = new AbortController();
     this.disposed = false;
+    this.offProcessLimit = host.onProcessLimit?.(() => this.stopIdle());
   }
 
   async models(agent) {
@@ -1448,6 +1450,18 @@ export class CodexMcpRuntime {
       if (!present.has(job.agent)) job.controller.abort(new DOMException("Agent stopped.", "AbortError"));
     for (const [key, idle] of this.idle)
       if (!present.has(idle.agent)) void this.closeIdle(key).catch(() => {});
+  }
+
+  async stopIdle() {
+    if (this.disposed) return false;
+    for (const [key, idle] of this.idle) {
+      // A follow-up can own the conversation while still resolving its workspace.
+      if (idle.closing || this.lanes.has(key)) continue;
+      // Claim it synchronously. A failed close rejects so the host can skip us.
+      await this.closeIdle(key);
+      return true;
+    }
+    return false;
   }
 
   closeIdle(key) {
@@ -1753,13 +1767,17 @@ export class CodexMcpRuntime {
         entry = undefined;
         await this.closeEntry(previous);
       };
+      const bridgeLost = () => transport.abort(new Error("The Buzz tool bridge closed."));
       const openFresh = async () => {
         check();
-        entry = { agent: delivery.agent.key, key, cwd, sandbox: config.sandbox,
+        entry = { agent: delivery.agent.key, key, cwd, sandbox: config.sandbox, onBridgeClosed: bridgeLost,
           rpc: new CodexRpc(this.host.spawn.bind(this.host), { cwd }) };
         await this.openBridge(entry);
         check();
-        await entry.rpc.open();
+        // Anchored wakes also have conversations. Only a mention waits for room,
+        // under this turn's Stop/transport signal, beyond its admission deadline.
+        const foreground = conversation && delivery.trigger?.type === "mention";
+        await entry.rpc.open(foreground ? { signal } : undefined);
         check();
         return readExecution();
       };
@@ -1799,7 +1817,6 @@ export class CodexMcpRuntime {
         }
         return result;
       };
-      const bridgeLost = () => transport.abort(new Error("The Buzz tool bridge closed."));
       const system = await this.kit.systemPrompt(delivery, {
         scope: config.scope, cwd, instructions: config.instructions,
         ...(conversation ? { conversation } : {}),
@@ -2038,6 +2055,8 @@ export class CodexMcpRuntime {
   }
   async dispose() {
     this.disposed = true;
+    this.offProcessLimit?.();
+    this.offProcessLimit = undefined;
     const catalogs = Promise.allSettled([...this.modelCatalogs.values()].map((entry) => entry.ready));
     this.modelCatalogController.abort();
     this.modelCatalogs.clear();
