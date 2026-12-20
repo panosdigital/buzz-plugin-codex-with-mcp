@@ -31,6 +31,7 @@ const modelGate = new Promise((resolve) => { releaseModel = resolve; });
 let runtimeHandler, runtimeRequests = 0, followUpReady, releaseFollowUp, silentRuntime = false;
 let addedBuzzTool = false;
 let scriptedCalls = [];
+let modelFailure;
 let httpInitializations = 0;
 const httpSessionsUsed = [];
 let runtimeReady, releaseRuntime;
@@ -73,6 +74,11 @@ const server = createServer(async (request, response) => {
     let body = "";
     for await (const chunk of request) body += chunk;
     modelInputs.push(JSON.parse(body));
+    if (modelFailure) {
+      response.writeHead(modelFailure.status, { "Content-Type": "application/json" });
+      response.end(JSON.stringify(modelFailure.body));
+      return;
+    }
     const step = modelInputs.length;
     if (step === 1) { modelReady(); await modelGate; }
     const calls = silentRuntime ? [] : runtimeHandler ? [
@@ -385,7 +391,7 @@ try {
     turnPrompt: async () => ({ text: "Publish a final reply through the local fixture.", cursor: "fixture" }),
     standalonePrompt: (_agent, text) => "Standalone context\n" + text,
     tools: () => async (message) => buzzAnswer(message),
-    reply: async (_agent, _conversation, text) => { fallbacks.push(text); },
+    reply: async (_agent, _conversation, text, options) => { fallbacks.push({ text, options }); },
   }, {
     getItem: (key) => values.get(key) ?? null,
     setItem: (key, value) => values.set(key, value),
@@ -587,6 +593,23 @@ try {
       "the new Buzz tool must work both immediately after refresh and on a warm follow-up");
   }
   console.log("PASS: adding a Buzz tool refreshed the saved thread's catalog once, and the tool worked on the next warm turn.");
+  let expectedSpawns = nativeSpawns;
+  for (const failure of [
+    { status: 404, body: { error: { code: "model_not_found", type: "invalid_request_error", message: "Provider rejection" } } },
+    { status: 400, body: { detail: `The '${model.value}' model is not supported when using Codex with a ChatGPT account.` } },
+  ]) {
+    modelFailure = failure;
+    const pending = [];
+    await runtime.run({ agent: contextAgent, config: contextAgent.config,
+      signal: AbortSignal.timeout(20_000), workingUntil: (activity) => { pending.push(activity); } });
+    await assert.rejects(Promise.all(pending));
+    assert.equal(fallbacks.length, 1);
+    assert.equal(nativeSpawns, expectedSpawns, "the failed warm turn must force a fresh process for the retry");
+    expectedSpawns++;
+    assert.deepEqual(fallbacks.pop().options, { notifyOwner: true, modelUnavailable: modelInputs.at(-1).model });
+    assert.equal(turnStarts.at(-1).threadId, catalogThreadId);
+  }
+  console.log("PASS: missing and unsupported model failures prompt an inline model choice on warm and resumed turns.");
   console.log("PASS: a disk MCP toggle reopens the saved thread and disables the server. Loaded model/effort overrides stick, and the plugin reopens on effort changes to restore the resolved default.");
   console.log("PASS: warm context dedup, update, and clear, persistence across restart, turn-gated Buzz publication, approval policy, live/saved Activity reads, delivery handoff, and standalone execution.");
 } catch (error) {

@@ -129,6 +129,7 @@ function withToolCatalog(invoke, catalog = []) {
 }
 
 function fixture({ complete = true, fail, interceptTurnStart, holdThreadWrite, finalSend = false, normalized = {}, resolved = {},
+  failure = { message: "Fixture failure" },
   modelPages = [], turnPages = [], itemPages = {}, resumeTurns = [],
   account = { account: { type: "chatgpt" } }, version = "0.172.0" } = {}) {
   const storage = new MemoryStorage();
@@ -175,7 +176,7 @@ function fixture({ complete = true, fail, interceptTurnStart, holdThreadWrite, f
             calls.push(message);
             if (!message.method || message.id == null) continue;
             if (message.method === fail || (typeof fail === "function" && fail(message))) {
-              send({ id: message.id, error: { message: "Fixture failure" } });
+              send({ id: message.id, error: failure });
               continue;
             }
             if (message.method === "turn/start" && interceptTurnStart?.(message, send)) continue;
@@ -231,7 +232,9 @@ function fixture({ complete = true, fail, interceptTurnStart, holdThreadWrite, f
                 send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", text } } });
                 send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
               };
-              const turn = { finish, process, message, callTool, prepareTool };
+              const reject = (error) => send({ method: "turn/completed", params: { threadId,
+                turn: { id: turnId, status: "failed", error } } });
+              const turn = { finish, reject, process, message, callTool, prepareTool };
               if (bridge) bridge.turn = turn;
               turns.push(turn);
               starts.get(turns.length)?.resolve();
@@ -1837,6 +1840,175 @@ for (const throwing of [false, true]) {
     assert.equal(f.replies[0].options.notifyOwner, true);
   });
 }
+
+test("model picker uses the override rejected by thread/start and keeps private RPC data out of replies", async () => {
+  const f = fixture({ fail: "thread/start", failure: { code: -32602, message: "Invalid selection",
+    data: { codexErrorInfo: "modelNotFound", additionalDetails: "private details" } } });
+  await assert.rejects(f.run(f.delivery({ config: settings({ model: "agent-default" }), model: "override" })), /Invalid selection/);
+  assert.equal(f.replies.length, 1);
+  assert.deepEqual(f.replies[0].options, { notifyOwner: true, modelUnavailable: "override" });
+  assert.doesNotMatch(f.replies[0].text, /private details|bridge-secret/);
+  assert.equal(f.storage.values.size, 0);
+});
+
+test("model picker on resume uses the inherited model and lets a replacement resume the saved thread", async (t) => {
+  const f = fixture({ normalized: { model: "legacy" },
+    fail: ({ method, params }) => method === "thread/resume" && params.model === "legacy",
+    failure: { code: -32602, message: "Model legacy has been retired." } });
+  t.after(() => f.runtime.dispose());
+  await f.run(f.delivery({ model: "working" }));
+  await assert.rejects(f.run(f.delivery()), /has been retired/);
+  assert.deepEqual(f.replies[1].options, { notifyOwner: true, modelUnavailable: "legacy" });
+  await f.run(f.delivery({ model: "replacement" }));
+  assert.deepEqual(f.calls.filter(({ method }) => method === "thread/resume").map(({ params }) => params.threadId),
+    ["thread-1", "thread-1"]);
+  assert.equal(f.turns[1].message.params.model, "replacement");
+});
+
+test("model picker on turn/start uses the resolved model and restores the unacknowledged prompt", async () => {
+  const f = fixture({ fail: "turn/start", resolved: { model: "resolved" },
+    failure: { code: -32000, message: "Provider rejection", data: { code: "model_not_found" } } });
+  await assert.rejects(f.run(f.delivery({ model: "alias" })), /Provider rejection/);
+  assert.deepEqual(f.replies[0].options, { notifyOwner: true, modelUnavailable: "resolved" });
+  assert.equal(f.restores, 1);
+  assert.equal(f.acknowledged, 0);
+});
+
+const missingModel = { message: "Provider rejection", codexErrorInfo: "modelNotFound", additionalDetails: "private details" };
+const unsupported = { codexErrorInfo: "other", message: JSON.stringify({
+  detail: "The 'old-model' model is not supported when using Codex with a ChatGPT account.",
+}) };
+
+for (const failure of [missingModel, unsupported,
+  { message: JSON.stringify({ error: { code: "model_not_available", message: "Model old-model is not available for your account." } }) },
+  { message: "The model \`old-model\` does not exist or you do not have access to it." }]) {
+  test(`model picker on failed turn uses the attempted model for ${failure.codexErrorInfo ?? failure.message}`, async () => {
+    const config = settings({ model: "old-model" });
+    const f = fixture({ complete: false });
+    const running = assert.rejects(f.run(f.delivery({ config })));
+    await f.started(1);
+    config.model = "replacement";
+    f.turns[0].reject(failure);
+    await running;
+    assert.equal(f.replies.length, 1);
+    assert.deepEqual(f.replies[0].options, { notifyOwner: true, modelUnavailable: "old-model" });
+    assert.doesNotMatch(f.replies[0].text, /private details|bridge-secret|replacement/);
+    assert.equal(f.processes[0].ended, true);
+  });
+}
+
+test("model picker gives actionable text to hosts that ignore the new option", async () => {
+  const f = fixture({ fail: "thread/start", failure: missingModel });
+  f.kit.reply = async (_agent, _conversation, text, { notifyOwner }) => f.replies.push({ text, notifyOwner });
+  await assert.rejects(f.run(f.delivery({ model: "old-model" })));
+  assert.equal(f.replies.length, 1);
+  assert.equal(f.replies[0].notifyOwner, true);
+  assert.match(f.replies[0].text, /model.*unavailable/i);
+  assert.match(f.replies[0].text, /settings/i);
+});
+
+test("model picker respects the host ID limit without truncating or guessing a model", async () => {
+  for (const model of ["", "  ", "a".repeat(201), "a".repeat(200)]) {
+    const f = fixture({ fail: "thread/start", failure: missingModel });
+    await assert.rejects(f.run(f.delivery({ model })));
+    assert.deepEqual(f.replies[0].options, model.length === 200
+      ? { notifyOwner: true, modelUnavailable: model } : { notifyOwner: true });
+  }
+});
+
+for (const [label, failure] of [
+  ["outer 401", { code: 401, message: "Authentication required.", data: { codexErrorInfo: "modelNotFound" } }],
+  ["outer 429", { code: 429, message: "Too many requests.", data: { codexErrorInfo: "modelNotFound" } }],
+  ["nested quota code", { code: -32602, message: "Quota exceeded.",
+    data: { code: "model_not_found", error: { code: "insufficient_quota" } } }],
+  ["nested rate limit", { ...missingModel, data: { codexErrorInfo: "rateLimitExceeded" } }],
+  ["nested auth type", { ...unsupported, data: { error: { type: "authentication_error" } } }],
+  ["nested auth status", { ...missingModel, data: { error: { httpStatusCode: 401 } } }],
+]) {
+  test(`model picker preserves the ordinary RPC failure for ${label}`, async () => {
+    const f = fixture({ fail: "thread/start", failure });
+    await assert.rejects(f.run(f.delivery({ model: "old-model" })), { message: failure.message });
+    assert.deepEqual(f.replies, [{ text: `Codex with MCP could not finish: ${failure.message}`, options: { notifyOwner: true } }]);
+  });
+}
+
+for (const [label, error, codexErrorInfo = "other"] of [
+  ["auth type", { type: "authentication_error" }],
+  ["rate limit type", { type: "rate_limit_error", code: "model_not_found" }],
+  ["quota type", { type: "insufficient_quota", code: "model_not_found" }],
+  ["auth code", { type: "invalid_request_error", code: "invalid_api_key" }, "modelNotFound"],
+  ["rate limit status", { status: 429 }, "modelNotFound"],
+]) {
+  test(`model picker preserves the ordinary failed turn for provider ${label}`, async () => {
+    // Codex 0.179.0 forwards an HTTP 400 authentication_error as "other" with the raw JSON body.
+    const message = JSON.stringify({ error: { ...error, message: JSON.parse(unsupported.message).detail } });
+    const f = fixture({ complete: false });
+    const running = assert.rejects(f.run(f.delivery({ model: "old-model" })), { message });
+    await f.started(1);
+    f.turns[0].reject({ message, codexErrorInfo });
+    await running;
+    assert.deepEqual(f.replies, [{ text: `Codex with MCP could not finish: ${message}`, options: { notifyOwner: true } }]);
+  });
+}
+
+test("model picker ignores unrelated errors and incompatible structured causes", async () => {
+  for (const failure of [
+    { message: "Model old-model does not support reasoning effort high", codexErrorInfo: "badRequest" },
+    { message: "Unsupported parameter: model", codexErrorInfo: "badRequest" },
+    { message: "The model other-model has been retired." },
+    { message: "MCP tool failed: Model old-model is unavailable" },
+    { message: "Quota exceeded for model old-model", code: "insufficient_quota" },
+    { ...unsupported, code: 429 },
+    { ...unsupported, code: "invalid_api_key" },
+    ...["unauthorized", "rateLimitExceeded", "usageLimitExceeded", { httpConnectionFailed: { httpStatusCode: 404 } }]
+      .map((codexErrorInfo) => ({ ...unsupported, codexErrorInfo })),
+  ]) {
+    const f = fixture({ complete: false });
+    const running = assert.rejects(f.run(f.delivery({ model: "old-model" })));
+    await f.started(1);
+    f.turns[0].reject(failure);
+    await running;
+    assert.deepEqual(f.replies[0].options, { notifyOwner: true }, failure.message);
+  }
+  const f = fixture({ fail: "account/read", failure: missingModel });
+  await assert.rejects(f.run(f.delivery({ model: "old-model" })));
+  assert.deepEqual(f.replies[0].options, { notifyOwner: true });
+});
+
+test("model picker stays silent after Stop, a published final reply, or a stale setup", async () => {
+  for (const stop of [true, false]) {
+    const f = fixture({ complete: false });
+    let interrupt;
+    const running = f.run(f.delivery({ model: "old-model", interruptible(callback) { interrupt = callback; } }));
+    await f.started(1);
+    if (!stop) await f.turns[0].callTool({ id: 90, method: "tools/call",
+      params: { name: "send", arguments: { text: "Done", final: true } } });
+    f.turns[0].reject(missingModel);
+    if (stop) await interrupt();
+    await running;
+    await f.processes[0].exited;
+    assert.deepEqual(f.replies, []);
+  }
+  const f = fixture({ failure: missingModel, fail({ method }) {
+    if (method !== "thread/start") return false;
+    wake.invalidate();
+    return true;
+  } });
+  const wake = guardedDelivery(f, { model: "old-model" });
+  await f.run(wake.delivery);
+  assert.deepEqual(wake.events, ["ignored"]);
+  assert.deepEqual(f.replies, []);
+});
+
+test("model picker never posts from standalone runOnce", async () => {
+  const f = fixture({ complete: false });
+  const result = f.runtime.runOnce({ delivery: f.delivery({ model: "old-model" }), key: "timer",
+    signal: new AbortController().signal, prompt: async () => "Standalone" });
+  await f.started(1);
+  f.turns[0].reject(missingModel);
+  assert.deepEqual(await result, { ok: false, error: missingModel.message });
+  assert.deepEqual(f.replies, []);
+});
 
 test("a failed Codex turn with no reply remains an error", async () => {
   const f = fixture({ complete: false });

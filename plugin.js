@@ -26,6 +26,13 @@ class FrameTooLarge extends Error {
   constructor() { super("Codex output exceeded the frame limit."); }
 }
 
+class ModelUnavailable extends Error {
+  constructor(message, model) {
+    super(message);
+    this.model = model;
+  }
+}
+
 function asError(problem) {
   if (problem instanceof Error) return problem;
   return new Error(typeof problem === "string" ? problem
@@ -255,6 +262,48 @@ export function turnParams(opened, text, system) {
   };
 }
 
+function modelUnavailable(failure, model) {
+  // Codex 0.179 can return a provider's JSON body as the entire message
+  // with "other", including the ChatGPT account restriction. Inspect only
+  // the provider error fields, never logs, tool output or additionalDetails.
+  let message = text(failure.message).trim();
+  let body;
+  if (message.startsWith("{")) {
+    try { body = JSON.parse(message); } catch { /* Still check the RPC code. */ }
+    message = text(body?.detail ?? body?.error?.message).trim();
+  }
+
+  // Check all layers before accepting model evidence. An outer 401/429 or
+  // a provider authentication or quota error overrides a nested model code.
+  for (const source of [failure, failure.data, failure.data?.error, body, body?.error]) {
+    if (!source) continue;
+    const { codexErrorInfo, code, type, status, statusCode, httpStatusCode } = source;
+    if (codexErrorInfo != null && !["other", "badRequest", "modelNotFound"].includes(codexErrorInfo)) return false;
+    if ([code, status, statusCode, httpStatusCode].some((value) => [401, 429, "401", "429"].includes(value))) return false;
+    if ([code, type].some((value) => typeof value === "string" &&
+        !["invalid_request_error", "unsupported_model", "model_not_available", "model_not_found"].includes(value))) return false;
+  }
+  if ([failure.codexErrorInfo, failure.data?.codexErrorInfo].includes("modelNotFound")) return true;
+  if ([failure.code, failure.data?.code, failure.data?.error?.code, body?.error?.code].includes("model_not_found")) return true;
+
+  // Match a denial of this model itself. Unsupported options, tools and
+  // input types often mention the model too.
+  const match = /^(?:the )?model ['"`]?([^\s'"`]+)['"`]? (.+)$/i.exec(message) ??
+    /^(?:the )?['"`]?([^\s'"`]+)['"`]? model (.+)$/i.exec(message);
+  if (!match || match[1] !== model) return false;
+  const reason = match[2].toLowerCase().replace(/\.$/, "");
+  return /^(?:does not exist(?: or you do not have access to it)?|was not found|has been retired|is retired)$/.test(reason) ||
+    /^is (?:no longer available|unavailable|not available|not supported|unsupported)(?: for (?:your|this) account)?$/.test(reason) ||
+    reason === "is not supported when using codex with a chatgpt account";
+}
+
+function codexFailure(failure, fallback, attemptedModel) {
+  const message = failure?.message || fallback;
+  const model = text(attemptedModel).trim();
+  return model && failure && modelUnavailable(failure, model)
+    ? new ModelUnavailable(message, model) : new Error(message);
+}
+
 export class CodexRpc {
   constructor(spawn, options = {}, requestTimeoutMs = 45_000) {
     this.spawn = spawn;
@@ -318,7 +367,7 @@ export class CodexRpc {
           if (!waiter) continue;
           this.pending.delete(message.id);
           clearTimeout(waiter.timer);
-          if (message.error) waiter.reject(new Error(message.error.message || "Codex request failed."));
+          if (message.error) waiter.reject(codexFailure(message.error, "Codex request failed.", waiter.model));
           else waiter.resolve(message.result);
         } else if (message.id != null && message.method) {
           // Never approve an action on behalf of an absent human.
@@ -373,7 +422,8 @@ export class CodexRpc {
         this.pending.delete(id);
         reject(new Error(`Codex ${method} timed out.`));
       }, timeoutMs);
-      const request = { resolve, reject, timer, beforeWrite };
+      const model = ["thread/start", "thread/resume", "turn/start"].includes(method) ? params.model : undefined;
+      const request = { resolve, reject, timer, beforeWrite, model };
       this.pending.set(id, request);
       void this.send({ id, method, params }, request).catch((error) => {
         clearTimeout(timer);
@@ -1855,7 +1905,8 @@ export class CodexMcpRuntime {
           live.completed = true;
           live.turnId = undefined;
           if (event.turn?.status === "completed") resolveTurn();
-          else rejectTurn(new Error(event.turn?.error?.message || `Codex turn ${event.turn?.status ?? "failed"}.`));
+          else rejectTurn(codexFailure(event.turn?.error, `Codex turn ${event.turn?.status ?? "failed"}.`,
+            event.turn?.status === "failed" ? params.model : undefined));
         }
       });
       const params = turnParams(opened, prompt.text, updateContext ? system : undefined);
@@ -1909,8 +1960,13 @@ export class CodexMcpRuntime {
         if (handedOff) await gate?.drain({ finalOnly: true });
         if (!finalSent && !stopSignal.aborted) {
           // Do not add process stderr, MCP configuration or authentication material.
-          await this.kit.reply(delivery.agent, conversation,
-            `Codex with MCP could not finish: ${error.message}`, { notifyOwner: true });
+          const options = { notifyOwner: true };
+          let reason = error.message;
+          if (error instanceof ModelUnavailable) {
+            if (error.model.length <= 200) options.modelUnavailable = error.model;
+            reason = "The selected model is unavailable. Choose another model in the agent’s settings and try again.";
+          }
+          await this.kit.reply(delivery.agent, conversation, `Codex with MCP could not finish: ${reason}`, options);
         }
       }
       throw error;
