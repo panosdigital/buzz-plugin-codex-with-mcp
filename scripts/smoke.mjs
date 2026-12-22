@@ -154,6 +154,7 @@ const bridge = {
   url: `http://127.0.0.1:${server.address().port}/mcp`,
   headers: [{ name: "Authorization", value: `Bearer ${token}` }],
 };
+const mcpServers = { servers: [], enabledInherited: ["local_fixture", "http_fixture", "disabled_fixture"] };
 const configText = `
 model = "gpt-5.4"
 model_provider = "fixture"
@@ -182,6 +183,10 @@ approval_mode = "approve"
 command = ${JSON.stringify(process.execPath)}
 args = [${JSON.stringify(fixturePath)}, "--must-not-start", ${JSON.stringify(disabledMarker)}]
 enabled = false
+[mcp_servers.unselected_fixture]
+command = ${JSON.stringify(process.execPath)}
+args = [${JSON.stringify(fixturePath)}, "--must-not-start", ${JSON.stringify(disabledMarker)}]
+enabled = true
 `;
 await writeFile(join(temporaryDirectory, "config.toml"), configText);
 let stderr = "";
@@ -230,7 +235,7 @@ try {
   await assert.rejects(access(startMarker), "model discovery must not start configured MCP programs");
   rpc = await new CodexRpc(nativeSpawn, { cwd: temporaryDirectory }).open();
   const { config: normalized } = await rpc.request("config/read", { cwd: temporaryDirectory });
-  const params = threadParams(settings(), temporaryDirectory, usageIdentity, normalized, bridge);
+  const params = threadParams({ ...settings(), mcpServers }, temporaryDirectory, usageIdentity, normalized, bridge);
   const opened = await rpc.request("thread/start", params);
   const { thread } = opened;
   const inventory = await rpc.request("mcpServerStatus/list", { threadId: thread.id });
@@ -352,7 +357,7 @@ try {
   bridge.headers = [{ name: "Authorization", value: `Bearer ${token}` }];
   rpc = await new CodexRpc(nativeSpawn, { cwd: temporaryDirectory }).open();
   const resumed = await rpc.request("thread/resume", {
-    ...threadParams(settings({ sandbox: "danger-full-access" }), temporaryDirectory, "Local fixture", normalized, bridge),
+    ...threadParams({ ...settings({ sandbox: "danger-full-access" }), mcpServers }, temporaryDirectory, "Local fixture", normalized, bridge),
     threadId: thread.id, excludeTurns: true,
   });
   assert.equal(resumed.thread.id, thread.id);
@@ -407,7 +412,7 @@ try {
   // check so its available effort levels come from the installed Codex catalog.
   const model = catalog.models.find(({ efforts }) => efforts.includes("low") && efforts.includes("high"));
   assert.ok(model, "the real catalog must offer a model with Low and High");
-  const agent = { ...usageAgent, config: settings({ workspace: temporaryDirectory, model: model.value }) };
+  const agent = { ...usageAgent, config: { ...settings({ workspace: temporaryDirectory, model: model.value }), mcpServers } };
   const choices = await runtime.models(agent);
   assert.equal(choices.current, model.value);
   assert.equal(choices.models[0].effort, "high");
@@ -499,15 +504,27 @@ try {
   assert.equal(runtime.jobs.size, 0);
   assert.equal(values.size, 1, "a silent completion must preserve the saved conversation");
   assert.deepEqual(fallbacks, [], "a real silent completion must not publish a false error");
-  system = "";
   await rm(startMarker);
+  const deselected = [];
+  await runtime.run({ agent, config: { ...agent.config, mcpServers: { servers: [], enabledInherited: ["http_fixture"] } },
+    signal: AbortSignal.timeout(20_000), workingUntil: pending => deselected.push(pending) });
+  await Promise.all(deselected);
+  assert.equal(nativeSpawns, warmSpawns + 2, "a Buzz switch must reopen the loaded thread");
+  await assert.rejects(access(startMarker), "a deselected CLI server must stay off on resume");
+  const restored = [];
+  await runtime.run({ agent, config: agent.config,
+    signal: AbortSignal.timeout(20_000), workingUntil: pending => restored.push(pending) });
+  await Promise.all(restored);
+  assert.equal(nativeSpawns, warmSpawns + 3);
+  await rm(startMarker);
+  system = "";
   await writeFile(join(temporaryDirectory, "config.toml"), configText.replace("enabled = true", "enabled = false"));
   const beforeClear = modelInputs.length, clearing = [];
   await runtime.run({ agent, config: agent.config,
     signal: AbortSignal.timeout(20_000), workingUntil: (pending) => { clearing.push(pending); } });
   await Promise.all(clearing);
-  assert.equal(nativeSpawns, warmSpawns + 2, "a changed MCP setting must reopen the thread");
-  assert.equal(runtimeBridges, 3);
+  assert.equal(nativeSpawns, warmSpawns + 4, "a changed MCP setting must reopen the thread");
+  assert.equal(runtimeBridges, 5);
   await assert.rejects(access(startMarker), "the resumed thread must honor the newly disabled MCP server");
   assert.ok(latestDeveloper(modelInputs[beforeClear]).includes("including values that are now empty or absent"));
   assert.equal(latestDeveloper(modelInputs[beforeClear]).includes("Updated instructions"), false);
@@ -520,7 +537,7 @@ try {
   assert.equal(developerText(modelInputs[beforeOnce]).split(system).length - 1, 1);
   assert.equal(values.size, 1, "standalone execution must not create a saved conversation binding");
   assert.equal(runtime.jobs.size, 0);
-  assert.equal(nativeSpawns, warmSpawns + 3, "standalone execution must own its process");
+  assert.equal(nativeSpawns, warmSpawns + 5, "standalone execution must own its process");
   assert.deepEqual(fallbacks, [], "a standalone turn has no implicit publication destination");
 
   await runtime.control(agent, { channelId: usageChannel }, "new");
@@ -629,7 +646,8 @@ try {
   }
   console.log("PASS: missing and unsupported model failures prompt an inline model choice on warm and resumed turns.");
   console.log("PASS: a disk MCP toggle reopens the saved thread and disables the server. Loaded model/effort overrides stick, and the plugin reopens on effort changes to restore the resolved default.");
-  console.log("PASS: warm context dedup, update, and clear, persistence across restart, turn-gated Buzz publication, approval policy, live/saved Activity reads, delivery handoff, and standalone execution.");
+  await assert.rejects(access(disabledMarker), "disabled and unselected servers must never start");
+  console.log("PASS: inherited MCP selection, warm context dedup, update, and clear, persistence across restart, turn-gated Buzz publication, approval policy, live/saved Activity reads, delivery handoff, and standalone execution.");
 } catch (error) {
   console.error(error.message);
   // This environment contains only fixture servers, so stderr has no user configuration.

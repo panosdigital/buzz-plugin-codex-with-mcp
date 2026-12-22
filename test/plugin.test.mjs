@@ -94,6 +94,7 @@ function settingsView(f, ui) {
   const all = (node) => !node || typeof node !== "object" ? [] : [node, ...node.children.flatMap(all)];
   return {
     react,
+    mcp: registered.mcpServers,
     tab: registered.tabs.find((tab) => tab.role === "settings"),
     render(props, create = false) {
       activityRoot = undefined;
@@ -299,6 +300,93 @@ function fixture({ complete = true, fail, interceptTurnStart, holdThreadWrite, f
     delivery, started, run, agents, updateAgents, agentListeners, get restores() { return restores; }, get acknowledged() { return acknowledged; } };
 }
 
+const selected = (...enabledInherited) => ({ mcpServers: { servers: [], enabledInherited } });
+
+test("native MCP card discovers only available names with scoped config access", async (t) => {
+  const f = fixture({ normalized: { mcp_servers: {
+    local: { command: "secret", env: { KEY: "secret" } }, disabled: { enabled: false },
+  } } });
+  const view = settingsView(f);
+  t.after(() => view.dispose());
+  assert.deepEqual(view.mcp.transports, []);
+  assert.deepEqual(view.mcp.reserved, [BRIDGE_NAME]);
+  const agent = { ...f.delivery().agent, place: "here", config: { workspace: "/local" } };
+  assert.deepEqual(await view.mcp.inherited(agent), {
+    servers: [{ name: "local", source: "From your Codex config" }], taken: ["local", "disabled"],
+  });
+  assert.equal(f.processes[0].options.envAgent, agent.pubkey);
+  assert.equal(f.processes[0].ended, true);
+  assert.equal(f.calls.find(c => c.method === "config/read").params.cwd, "/local");
+  for (const fields of [{ protection: {} }, { place: "away" }, { configProblem: true }])
+    assert.deepEqual((await view.mcp.inherited({ ...agent, ...fields })).servers, []);
+  assert.equal(f.processes.length, 1);
+});
+
+test("native MCP discovery handles Desktop 1.0.21 and sanitizes config errors", async (t) => {
+  let failed = false;
+  const f = fixture({ fail: message => failed && message.method === "config/read",
+    failure: { message: "private config value" }, normalized: { mcp_servers: { remote: { url: "private" } } } });
+  const spawn = f.host.spawn;
+  f.host.spawn = async (id, options) => {
+    if (options.secrets) throw "That secret is not available to this process";
+    assert.equal(options.envAgent, undefined);
+    return spawn(id, options);
+  };
+  const view = settingsView(f);
+  t.after(() => view.dispose());
+  const agent = f.delivery().agent;
+  assert.deepEqual((await view.mcp.inherited(agent)).servers, [{ name: "remote", source: "From your Codex config" }]);
+  failed = true;
+  await assert.rejects(view.mcp.inherited(agent), { message: "Could not read MCP servers from your Codex config." });
+  assert.ok(f.processes.every(process => process.ended));
+});
+
+test("native MCP choices survive a draft, sync and reconstruction and invalidate warm reuse", async (t) => {
+  const normalized = { mcp_servers: { local: { command: "fixture", enabled: true }, other: { url: "https://example.org" } } };
+  const f = fixture({ normalized });
+  t.after(() => f.runtime.dispose());
+  const draft = new SettingsDraft(selected("other"));
+  draft.update({ draft: { ...settings(), model: "test" } });
+  let saved;
+  await draft.save(selected("local", "gone"), next => { saved = JSON.parse(JSON.stringify(withSyncedSettings(next, {}))); });
+  assert.deepEqual(saved.mcpServers, selected("local", "gone").mcpServers);
+  const run = async (config, on, count) => {
+    await f.run(f.delivery({ config }));
+    const calls = f.calls.filter(c => ["thread/start", "thread/resume"].includes(c.method));
+    assert.equal(calls.length, count);
+    const servers = calls.at(-1).params.config.mcp_servers;
+    assert.equal(servers.local.enabled, on);
+    assert.equal(servers.other.enabled, false);
+    assert.equal(Object.hasOwn(servers, "gone"), false);
+    assert.equal(servers[BRIDGE_NAME].required, true);
+  };
+  await run({}, false, 1);
+  await run(saved, true, 2);
+  await run(saved, true, 2);
+  await run({ ...saved, mcpPaused: "owner changed" }, false, 3);
+  await run(saved, true, 4);
+  await run(selected(), false, 5);
+  const second = new CodexMcpRuntime(f.host, f.kit, f.storage);
+  t.after(() => second.dispose());
+  for (const [key, config, enabled] of [["agent", saved, true], ["second", {}, false]]) {
+    const delivery = f.delivery({ config, agent: { ...f.delivery().agent, key, pubkey: key } });
+    assert.deepEqual(await second.runOnce({ delivery, key, signal: delivery.signal, prompt: async () => "check" }), { ok: true });
+    assert.equal(f.calls.filter(c => c.method === "thread/start").at(-1).params.config.mcp_servers.local.enabled, enabled);
+  }
+});
+
+test("native MCP custom entries fail safely before starting Codex", async (t) => {
+  const f = fixture();
+  t.after(() => f.runtime.dispose());
+  for (const entry of [{ command: "private", env: ["private"] }, { url: "private", headers: ["private"] }]) {
+    const delivery = f.delivery({ config: { mcpServers: { servers: [{ ...entry, enabled: true }], enabledInherited: [] } } });
+    const result = await f.runtime.runOnce({ delivery, key: "test", signal: delivery.signal, prompt: async () => "check" });
+    assert.match(result.error, /Codex config/);
+    assert.doesNotMatch(result.error, /private/);
+  }
+  assert.equal(f.processes.length, 0);
+});
+
 test("thread configuration preserves transports, credentials, disabled servers and tool restrictions", () => {
   const servers = {
     local: { command: "node", args: ["server.mjs"], env: { TOKEN: "secret" }, enabled_tools: ["read"] },
@@ -307,7 +395,7 @@ test("thread configuration preserves transports, credentials, disabled servers a
     disabled: { command: "do-not-run", enabled: false },
   };
   const before = JSON.stringify(servers);
-  const result = threadParams(settings(), "/workspace", "instructions", { mcp_servers: servers }, {
+  const result = threadParams({ ...settings(), ...selected("local", "remote", "disabled") }, "/workspace", "instructions", { mcp_servers: servers }, {
     url: "http://127.0.0.1/mcp", headers: [{ name: "Authorization", value: "Bearer local" }],
   });
   for (const [name, server] of Object.entries(servers)) assert.deepEqual(result.config.mcp_servers[name], server);
@@ -1003,7 +1091,8 @@ test("MCP edits invalidate the loaded thread, while a reorder preserves it", asy
     assert.equal(bridge.closeCount, 1);
     const resume = f.calls.filter(({ method }) => method === "thread/resume").at(-1);
     const { [BRIDGE_NAME]: buzz, ...external } = resume.params.config.mcp_servers;
-    assert.deepEqual(external, servers);
+    assert.deepEqual(external, Object.fromEntries(Object.entries(servers).map(([name, server]) =>
+      [name, { ...server, enabled: false }])));
     assert.equal(buzz.url, f.bridges.at(-1).url);
   }
   assert.equal(f.processes.length, 5);

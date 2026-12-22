@@ -185,7 +185,20 @@ export function validate(config) {
     throw new Error("Workspace cannot contain control characters.");
 }
 
-export function threadParams(config, cwd, systemPrompt, normalized, bridge) {
+// Buzz resolves ownership before delivery. Keep its reserved fields out of
+// editable settings so an older draft can't overwrite a newer card save.
+function inheritedNames(config) {
+  const list = config?.mcpServers;
+  if (config?.mcpPaused != null || list === undefined) return [];
+  if (!Array.isArray(list?.servers) || !Array.isArray(list.enabledInherited) ||
+      !list.enabledInherited.every(name => typeof name === "string"))
+    throw new Error("Reset the unreadable MCP list in agent settings.");
+  if (list.servers.some(server => server?.enabled !== false))
+    throw new Error("Disable or remove custom MCP servers in Buzz. Use your Codex config instead. This plugin cannot read Buzz MCP secrets.");
+  return [...new Set(list.enabledInherited)].sort();
+}
+
+export function threadParams(config, cwd, systemPrompt, normalized, bridge, inherited = inheritedNames(config)) {
   // config/read emits null for unset options. JSON overrides turn null into
   // empty TOML strings, which are invalid for fields such as tool_timeout_sec.
   const withoutUnset = (value) => {
@@ -198,6 +211,9 @@ export function threadParams(config, cwd, systemPrompt, normalized, bridge) {
   const servers = withoutUnset(normalized?.mcp_servers ?? {});
   if (Object.hasOwn(servers, BRIDGE_NAME))
     throw new Error(`Rename the configured ${BRIDGE_NAME} MCP server; this name is reserved for Buzz.`);
+  const selected = new Set(inherited);
+  for (const [name, server] of Object.entries(servers))
+    if (!selected.has(name)) server.enabled = false;
   return {
     cwd,
     ...(config.model || normalized?.model ? { model: config.model || normalized.model } : {}),
@@ -1529,6 +1545,35 @@ export class CodexMcpRuntime {
     };
   }
 
+  async inheritedMcp(agent) {
+    const scope = environment(agent);
+    if (!scope.envAgent || agent.configProblem || this.disposed) return { servers: [], taken: [] };
+    const signal = this.modelCatalogController.signal;
+    let rpc;
+    const stop = () => { void rpc?.close().catch(() => {}); };
+    try {
+      const config = settings(agent.config);
+      validate(config);
+      const cwd = await this.host.resolveDirectory(config.workspace.trim(), { create: false });
+      signal.throwIfAborted();
+      rpc = new CodexRpc(this.host.spawn.bind(this.host), { cwd, ...scope });
+      signal.addEventListener("abort", stop, { once: true });
+      await rpc.open();
+      const { config: normalized } = await rpc.request("config/read", { cwd });
+      const own = normalized.mcp_servers ?? {};
+      return {
+        servers: Object.entries(own).filter(([name, server]) => name !== BRIDGE_NAME && server?.enabled !== false)
+          .map(([name]) => ({ name, source: "From your Codex config" })),
+        taken: Object.keys(own),
+      };
+    } catch {
+      throw new Error("Could not read MCP servers from your Codex config.");
+    } finally {
+      signal.removeEventListener("abort", stop);
+      await rpc?.close().catch(() => {});
+    }
+  }
+
   async models(agent) {
     if (agent.protection || agent.configProblem) return { current: "", models: [] };
     const signal = this.modelCatalogController.signal;
@@ -1727,7 +1772,7 @@ export class CodexMcpRuntime {
     // unchanged loaded thread, even if Buzz registered new tools.
     const sortedCatalog = catalog && { ...catalog, tools: [...catalog.tools]
       .sort((left, right) => String(left?.name).localeCompare(String(right?.name))) };
-    const signature = stableJson({ account, normalized, model: config.model || normalized.model,
+    const signature = stableJson({ account, normalized, inherited: config.inherited, model: config.model || normalized.model,
       effort: config.effort || normalized.model_reasoning_effort, catalog: sortedCatalog });
     return { account, normalized, signature, catalog };
   }
@@ -1887,7 +1932,8 @@ export class CodexMcpRuntime {
         check();
         throw new Error("The workspace changed. Use New session before running in another workspace.");
       }
-      const runConfig = { ...config, model: delivery.model || config.model, effort: delivery.effort || config.effort };
+      const runConfig = { ...config, model: delivery.model || config.model, effort: delivery.effort || config.effort,
+        inherited: inheritedNames(delivery.config) };
       const tools = this.kit.tools(delivery.agent, conversation, {
         read: (path) => { signal.throwIfAborted(); return this.host.readFile(path, { cwd }); },
         workspaceAccess: true,
@@ -1990,7 +2036,7 @@ export class CodexMcpRuntime {
           entry.onBridgeClosed = bridgeLost;
           if (entry.bridgeClosed) bridgeLost();
           signal.throwIfAborted();
-          const params = threadParams(runConfig, cwd, instructions, normalized, bridge);
+          const params = threadParams(runConfig, cwd, instructions, normalized, bridge, runConfig.inherited);
           // Returning history here can exceed the RPC frame limit. Activity
           // reads it separately through the paginated endpoints.
           entry.opened = saved
@@ -2702,7 +2748,14 @@ export function apply(ctx) {
       ];
     },
     migrationWarning: "The new provider uses separate sessions. Review its model and permission settings.",
-    summary: (agent) => settings(agent.config).model || "Codex default · MCP enabled",
+    summary: (agent) => settings(agent.config).model || "Codex default",
+    mcpServers: {
+      label: "Codex",
+      transports: [],
+      reserved: [BRIDGE_NAME],
+      note: "Turn on servers from your Codex config here. Changes apply on the next turn. Add server is unsupported. Disable or remove custom entries before running this agent.",
+      inherited: agent => runtime.inheritedMcp(agent),
+    },
     Create,
     tabs: [{ id: "settings", role: "settings", splitSettings: true, title: "Settings", component: Settings },
       { id: "activity", role: "activity", title: "Activity", component: Activity }],

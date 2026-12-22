@@ -10,7 +10,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ## Features
 
-- Use enabled local and remote Codex MCP servers with their configured authentication, approval policies, and tool restrictions.
+- Choose local and remote Codex MCP servers per agent, keeping their configured authentication, approval policies, and tool restrictions.
 - Reply through Buzz messaging and collaboration tools under the agent’s own identity and permissions.
 - Choose a model and supported reasoning effort from the local Codex catalog, with per-message thinking overrides in Buzz’s composer.
 - Keep separate conversations by thread or channel, with saved session bindings.
@@ -48,7 +48,8 @@ There is no dependency-install or build step. The plugin loads directly from `ma
 1. In Buzz, open **Agents → New agent**.
 2. In **Harness**, choose **Codex with MCP** under **Local**.
 3. Give the agent a name, choose its **Workspace** and **Instructions**, and keep **Model** and **Thinking** on Default (to inherit local Codex settings) or pick explicit values. Select **Create agent**.
-4. Mention the agent and ask for one read-only action through a configured MCP server to verify the tool call and Buzz reply.
+4. Open the agent’s **Settings → MCP servers** and turn on the Codex servers it needs.
+5. Mention the agent and ask for one read-only action through a selected server to verify the tool call and Buzz reply.
 
 ### Update
 
@@ -66,6 +67,16 @@ These steps apply to installations of `digital.panos.buzz-plugin-codex-with-mcp`
 - **Workspace** sets the agent’s starting directory and the main write boundary in workspace-only mode. The default is `~/.buzz`; choose a narrower project directory when appropriate. Reads outside that tree, permitted temporary directories, and additional configured roots follow Codex’s effective policy.
 - **Sessions** groups conversations by thread or by channel.
 - **Execution access** controls command sandboxing on this device (see below).
+
+### MCP servers
+
+**External servers start off**, including on the first update from a version that used all enabled Codex servers automatically. In the native **MCP servers** card (available in Buzz Desktop 1.0.21), select servers under **From your Codex config**. If your build lacks the card, upgrade Buzz to choose servers. Buzz saves each agent’s choices across settings edits, reloads and plugin updates.
+
+The card lists servers enabled in the workspace’s effective Codex configuration. Buzz matches saved choices by exact server name. A new name starts off. A removed or CLI-disabled server stays unavailable while absent or disabled. Reusing a selected name can activate its replacement, including on another device. Turn the switch off before repurposing a name.
+
+Changes apply on the next turn, including standalone runs. No agent restart or new session is required. Active turns finish with their original servers. When Buzz pauses the list after a settings change by someone other than the owner, only the internal Buzz bridge remains available.
+
+Use Codex to configure and authenticate servers. **Add server** can still appear in Buzz, but this plugin supports only inherited servers. It cannot read Buzz’s per-server environment or header secrets. Enabled custom entries block execution until you disable or remove them.
 
 ### Execution access
 
@@ -90,7 +101,7 @@ The manifest requests:
 
 Saving affects new processes. Choose **Restart agent** after editing one agent or **Restart agents** after changing device defaults to replace warm processes. Refresh the model list if it was already open.
 
-Buzz authorizes and signs its own operations; the plugin does not pass a private Buzz signing key to Codex. Its host-bound Buzz tool catalog is approved at the Codex layer while Buzz enforces the agent’s identity and permissions. External MCP approval policies, enabled state, transports, and tool filters are preserved. The internal server name `buzz_codex_mcp` is reserved.
+Buzz authorizes and signs its own operations. The plugin does not pass a private Buzz signing key to Codex. Its host-bound Buzz tool catalog is approved at the Codex layer while Buzz enforces the agent’s identity and permissions. Selected servers retain their Codex approval policies, transports and tool filters. The internal server name `buzz_codex_mcp` is reserved.
 
 The plugin stores session IDs, workspace, prompt cursor, and optional conversation label/time locally. It does not copy transcript bodies, normalized MCP configuration, or authentication headers into that store, and it operates no telemetry backend. Codex, Buzz, and connected MCP servers retain their own storage and data-handling policies; prompts, files, and tool calls may reach the configured model provider and connected services.
 
