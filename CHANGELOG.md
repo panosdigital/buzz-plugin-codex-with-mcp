@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.8 — 2026-12-22
+
+- Choose which Codex-configured MCP servers each agent can use in Buzz Desktop 1.0.21+’s native **MCP servers** settings card, preserving Codex authentication, approval policies, and tool restrictions.
+- External MCP servers start off by default—including on first update—and saved per-agent choices match by exact Codex server name, persist across settings edits, reloads, and plugin updates, and apply on the next turn without restarting the agent.
+- Honors Buzz’s MCP pause state while keeping the internal Buzz bridge active; enabled Buzz-managed custom MCP entries remain unsupported and block execution until disabled or removed.
+
 ## 0.1.7 — 2026-12-20
 
 - Configure device-wide and per-agent environment variables in Buzz Desktop 1.0.22+’s native **Environment variables** settings (adds the `agentEnv` host grant on upgrade; older Buzz builds fall back cleanly).
