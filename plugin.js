@@ -1311,10 +1311,48 @@ function incompleteUsage(thread, gap, place, earlier) {
   };
 }
 
+const PROCESS_LIMIT = "Too many processes are running";
+const atProcessLimit = error => error === PROCESS_LIMIT || error?.message === PROCESS_LIMIT;
+const NOBODY_WAITING = new Error("Nobody is waiting for Usage.");
+const USAGE_PARTIAL_MS = 1000;
+
 export function createUsageReader(host, { ownerReadable, savedSessions } = {}) {
   let listing;
   const scans = new Map();
-  async function collect(since, controller) {
+  const queue = new Set();
+  let busy = false;
+  function releaseRoom() {
+    const next = queue.values().next().value;
+    if (next) next();
+    else busy = false;
+  }
+  function roomTurn(signal) {
+    signal.throwIfAborted();
+    if (!busy) {
+      busy = true;
+      return releaseRoom;
+    }
+    return new Promise((resolve, reject) => {
+      const cancel = () => {
+        queue.delete(start);
+        reject(signal.reason);
+      };
+      const start = () => {
+        queue.delete(start);
+        signal.removeEventListener("abort", cancel);
+        resolve(releaseRoom);
+      };
+      queue.add(start);
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+  }
+
+  function forget(since, scan) {
+    if (scans.get(since) === scan) scans.delete(since);
+  }
+
+  async function collect(since, scan) {
+    const { controller, sessions, unreadable } = scan;
     const { signal } = controller;
     const now = Date.now(), previous = listing;
     const warm = previous && previous.since <= since && now >= previous.started &&
@@ -1324,14 +1362,34 @@ export function createUsageReader(host, { ownerReadable, savedSessions } = {}) {
     const coverage = Math.min(previous?.since ?? since, since);
     const from = warm ? Math.max(coverage, previous.before - USAGE_LOOKBACK_MS) : coverage;
     const earlier = previous?.reads ?? new Map(), reads = new Map();
-    const sessions = [], unreadable = [];
+    let release;
     let before = now;
     const rpc = new CodexRpc(host.spawn.bind(host));
     const stop = () => { void rpc.close().catch(() => {}); };
     signal.addEventListener("abort", stop, { once: true });
     try {
       signal.throwIfAborted();
-      await rpc.open();
+      try {
+        await rpc.open();
+      } catch (error) {
+        if (rpc.process || !atProcessLimit(error) || !scan.waiters) throw error;
+        // A new waiter can arrive while a cancelled host request unwinds.
+        for (;;) {
+          scan.room = new AbortController();
+          const roomSignal = AbortSignal.any([signal, scan.room.signal]);
+          try {
+            release ??= await roomTurn(roomSignal);
+            roomSignal.throwIfAborted();
+            await rpc.open({ signal: roomSignal });
+            break;
+          } catch (failure) {
+            if (rpc.process || roomSignal.reason !== NOBODY_WAITING) throw failure;
+            if (!scan.waiters) throw new Error(PROCESS_LIMIT);
+          } finally {
+            scan.room = undefined;
+          }
+        }
+      }
       const threads = await listUsageHistory(rpc, signal, {}, from);
       const changed = warm ? await changedUsageTrees(rpc, signal, earlier, from) : undefined;
       // Subagents contribute only through their parent, even if a Codex
@@ -1394,67 +1452,114 @@ export function createUsageReader(host, { ownerReadable, savedSessions } = {}) {
       };
       await Promise.all(Array.from({ length: USAGE_READERS }, worker));
     } catch (error) {
+      // Remove refusals before yielding to close so a new waiter can retry.
+      forget(since, scan);
       controller.abort();
       throw error;
     } finally {
       signal.removeEventListener("abort", stop);
-      await rpc.close();
+      try {
+        await rpc.close();
+        // Abort can finish close() before spawn returns. Killing that late
+        // process requests shutdown, but Desktop counts its slot until exit.
+        if (release && rpc.process) await rpc.process.exited;
+      } finally {
+        release?.();
+      }
     }
     signal.throwIfAborted();
     // A concurrent scan may have already replaced our base snapshot.
     if (listing === previous) listing = { since: coverage, before, started: now, full: warm ? previous.full : now, reads };
-    return { sessions, unreadable };
   }
 
-  return async (agent, { since, signal }) => {
+  return async (agent, { since, signal, waiting = false, partial }) => {
     signal.throwIfAborted();
     if (agent.protection) throw new Error("Codex with MCP cannot read usage for protected agents.");
     let scan = scans.get(since);
     if (!scan) {
-      const controller = new AbortController();
-      scan = { controller, readers: 0, result: collect(since, controller) };
+      scan = { controller: new AbortController(), readers: 0, waiters: 0, sessions: [], unreadable: [] };
       scans.set(since, scan);
     }
     scan.readers++;
-    let abort;
-    const stopped = new Promise((_, reject) => {
-      abort = () => reject(signal.reason);
-      signal.addEventListener("abort", abort, { once: true });
-    });
-    try {
-      const result = await Promise.race([scan.result, stopped]).catch(() => {
-        signal.throwIfAborted();
-        throw new Error("Could not read Codex with MCP usage.");
-      });
+    if (waiting === true) scan.waiters++;
+    let timer, done = false, projecting = false, last = [];
+    const revisions = new WeakMap(), gaps = new Map();
+    async function project() {
       signal.throwIfAborted();
-      const sessions = result.sessions.filter(({ owner }) =>
+      const sessions = scan.sessions.filter(({ owner }) =>
         owner.key === agent.key && owner.pubkey === agent.pubkey).map(({ session }) => session);
-      if (result.unreadable.length && savedSessions && usageMembership(agent.key, agent.pubkey)) {
+      if (scan.unreadable.length && savedSessions && usageMembership(agent.key, agent.pubkey)) {
         const bindings = new Map(savedSessions(agent.key).filter((row) => row.threadId)
           .map((row) => [row.threadId, row]));
-        for (const { thread, gap } of result.unreadable) {
+        for (const { thread, gap } of scan.unreadable) {
           const binding = bindings.get(thread.id);
           if (binding?.cwd && binding.cwd === thread.cwd) {
             const { channelId, root } = binding;
-            sessions.push(incompleteUsage(thread, gap, { channelId, ...(root && { root }) }));
+            let snapshot = gaps.get(thread);
+            if (!snapshot || snapshot.channelId !== channelId || snapshot.root !== (root || undefined)) {
+              snapshot = incompleteUsage(thread, gap, { channelId, ...(root && { root }) });
+              gaps.set(thread, snapshot);
+            }
+            sessions.push(snapshot);
           }
         }
       }
       const projected = [];
       for (const snapshot of sessions.sort(sortUsage)) {
         const { channelId, root: _, title: __, ...counts } = snapshot;
-        const session = ownerReadable?.(agent.key, channelId) === true ? snapshot : counts;
-        const revision = await digestSystem(JSON.stringify(session));
+        const readable = ownerReadable?.(agent.key, channelId) === true;
+        const session = readable ? snapshot : counts;
+        let cached = revisions.get(snapshot);
+        if (!cached) revisions.set(snapshot, cached = {});
+        const revision = await (cached[readable] ??= digestSystem(JSON.stringify(session)));
         signal.throwIfAborted();
+        if (done) return;
         projected.push({ ...session, revision });
       }
       return projected;
-    } finally {
-      signal.removeEventListener("abort", abort);
+    }
+
+    function leave() {
+      if (done) return;
+      done = true;
+      if (timer !== undefined) clearInterval(timer);
+      if (waiting === true && --scan.waiters === 0 && scan.readers > 1) scan.room?.abort(NOBODY_WAITING);
       if (--scan.readers === 0) {
-        scans.delete(since);
+        forget(since, scan);
         scan.controller.abort();
       }
+    }
+    let abort;
+    const stopped = new Promise((_, reject) => {
+      abort = () => { leave(); reject(signal.reason); };
+      signal.addEventListener("abort", abort, { once: true });
+    });
+    try {
+      scan.result ??= collect(since, scan);
+      if (typeof partial === "function" && !done) {
+        timer = setInterval(async () => {
+          if (done || projecting) return;
+          projecting = true;
+          try {
+            const rows = await project();
+            if (done || signal.aborted) return;
+            if (rows.length === last.length && rows.every((row, i) => row.revision === last[i])) return;
+            last = rows.map(row => row.revision);
+            await partial(rows);
+          } catch {
+            // Progress is optional. A failed observer cannot fail the read.
+          } finally {
+            projecting = false;
+          }
+        }, USAGE_PARTIAL_MS);
+      }
+      return await Promise.race([scan.result.then(project), stopped]);
+    } catch (error) {
+      signal.throwIfAborted();
+      throw new Error(atProcessLimit(error) ? PROCESS_LIMIT : "Could not read Codex with MCP usage.");
+    } finally {
+      signal.removeEventListener("abort", abort);
+      leave();
     }
   };
 }

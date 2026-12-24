@@ -24,7 +24,7 @@ const signal = () => new AbortController().signal;
 const missing = (path) => new Error(`${path}: No such file`);
 const deferred = () => Promise.withResolvers();
 
-function fixture(threads, rollouts, { list, read, open, ownerReadable = () => true, savedSessions,
+function fixture(threads, rollouts, { list, read, open, admit, exit, afterKill, ownerReadable = () => true, savedSessions,
   userAgent = "buzz_codex_mcp/0.179.0 (fixture)" } = {}) {
   const calls = [], paths = [], processes = [];
   const host = {
@@ -32,12 +32,17 @@ function fixture(threads, rollouts, { list, read, open, ownerReadable = () => tr
       assert.equal(secrets, undefined);
       assert.equal(envAgent, undefined);
       assert.equal(id, "codex");
-      assert.equal(makeRoom, undefined, "Usage refreshes cannot evict other harnesses");
+      if (admit) await admit(makeRoom);
+      else assert.equal(makeRoom, undefined, "Usage refreshes cannot evict other harnesses");
       const { promise: exited, resolve } = deferred();
       const process = {
         exited, ended: false, killed: false,
-        async end() { this.ended = true; resolve(0); },
-        async kill() { this.killed = true; resolve(null); },
+        async end() { this.ended = true; if (exit) await exit(); resolve(0); },
+        async kill() {
+          this.killed = true;
+          if (afterKill) afterKill.then(() => resolve(null));
+          else resolve(null);
+        },
         async write(frame) {
           const { id, method, params } = JSON.parse(frame);
           calls.push({ method, params });
@@ -772,4 +777,259 @@ test("protected and already canceled reads make no host calls and host errors st
   assert.deepEqual(f.processes, []);
   await assert.rejects(f.usage(agent, { since, signal: signal() }), { message: "Could not read Codex with MCP usage." });
   assert.ok(f.processes[0].ended);
+});
+
+const limit = "Too many processes are running";
+const waited = (f, offset = 0, stop = signal()) => f.usage(agent, { since: since + offset, signal: stop, waiting: true });
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+test("usage limits survive native and wrapped refusals, other failures stay private", async () => {
+  for (const waiting of [undefined, false, true]) {
+    for (const error of [limit, new Error(limit), new Error(limit + " private")]) {
+      const attempts = [];
+      const f = fixture([], new Map(), { admit(room) { attempts.push(room); throw error; } });
+      const limited = error === limit || error.message === limit;
+      await assert.rejects(f.usage(agent, { since, waiting, signal: signal() }),
+        { message: limited ? limit : "Could not read Codex with MCP usage." });
+      assert.equal(attempts[0], undefined);
+      assert.equal(attempts.length, waiting && limited ? 2 : 1);
+      if (attempts.length === 2) assert.ok(attempts[1].signal instanceof AbortSignal);
+    }
+  }
+});
+
+test("waited usage opens in parallel with free slots", async () => {
+  const gate = deferred();
+  const f = fixture([], new Map(), { open: () => gate.promise });
+  const reads = Promise.all([waited(f), waited(f, 1)]);
+  await flush();
+  assert.equal(f.processes.length, 2);
+  gate.resolve();
+  await reads;
+});
+
+test("waited usage releases a room turn only after exit and skips cancelled turns", async () => {
+  const gate = deferred(), cancel = new AbortController();
+  let initial = 0, retries = 0, exits = 0;
+  const f = fixture([], new Map(), {
+    admit(room) {
+      if (!room) { initial++; throw limit; }
+      assert.equal(retries++, exits);
+    },
+    async exit() { await gate.promise; exits++; },
+  });
+  const reads = Promise.allSettled(Array.from({ length: 6 }, (_, i) => waited(f, i, i === 2 ? cancel.signal : signal())));
+  await flush();
+  assert.equal(initial, 6);
+  assert.equal(retries, 1);
+  assert.equal(f.processes[0].ended, true);
+  cancel.abort();
+  gate.resolve();
+  assert.deepEqual((await reads).map((r) => r.reason?.name ?? r.value), [[], [], "AbortError", [], [], []]);
+  assert.equal(exits, 5);
+  assert.equal(retries, 5);
+});
+
+test("a queued room turn cancels immediately when only a background reader remains", async () => {
+  const gate = deferred(), cancel = new AbortController();
+  let retries = 0;
+  const f = fixture([], new Map(), {
+    admit(room) {
+      if (!room) throw limit;
+      retries++;
+    },
+    exit: () => gate.promise,
+  });
+  const active = waited(f);
+  const background = assert.rejects(f.usage(agent, { since: since + 1, signal: signal() }), { message: limit });
+  const queued = waited(f, 1, cancel.signal);
+  await flush();
+  cancel.abort();
+  await assert.rejects(queued, { name: "AbortError" });
+  await background;
+  assert.equal(retries, 1);
+  gate.resolve();
+  await active;
+});
+
+test("waiters join a background scan and only the last departure cancels room", async () => {
+  const first = new AbortController(), second = new AbortController(), attempts = [];
+  const f = fixture([], new Map(), { admit(room) {
+    attempts.push(room);
+    if (!room) throw new Error(limit);
+    return new Promise((_, reject) => room.signal.addEventListener("abort", () => reject(room.signal.reason)));
+  } });
+  const background = assert.rejects(f.usage(agent, { since, signal: signal() }), { message: limit });
+  const a = waited(f, 0, first.signal).catch(e => e), b = waited(f, 0, second.signal).catch(e => e);
+  await flush();
+  assert.equal(attempts.length, 2);
+  first.abort();
+  assert.equal((await a).name, "AbortError");
+  assert.equal(attempts[1].signal.aborted, false);
+  second.abort();
+  assert.equal(attempts[1].signal.aborted, true);
+  assert.equal((await b).name, "AbortError");
+  await background;
+  assert.equal(f.processes.length, 0);
+});
+
+test("a waited read joining around background refusal always gets a room attempt", async () => {
+  for (let delay = 0; delay < 10; delay++) {
+    const attempts = [];
+    const f = fixture([], new Map(), { admit(room) {
+      attempts.push(room);
+      if (!room) throw limit;
+    } });
+    const background = f.usage(agent, { since, signal: signal() }).catch(e => e.message);
+    for (let i = 0; i < delay; i++) await Promise.resolve();
+    const other = { key: "c".repeat(64), pubkey: "c".repeat(64) };
+    const results = await Promise.all([waited(f), f.usage(other, { since, waiting: true, signal: signal() })]);
+    assert.deepEqual(results, [[], []]);
+    assert.equal(attempts.filter(Boolean).length, 1);
+    assert.equal(f.processes.length, 1);
+    assert.deepEqual(await background, attempts.length === 2 ? [] : limit);
+  }
+});
+
+test("last waiter leaving after a room spawn keeps a background reader running", async () => {
+  const gate = deferred(), cancel = new AbortController();
+  const f = fixture([], new Map(), {
+    admit(room) { if (!room) throw limit; },
+    list: () => gate.promise,
+  });
+  const background = f.usage(agent, { since, signal: signal() });
+  const pending = waited(f, 0, cancel.signal);
+  await flush();
+  cancel.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.equal(f.processes[0].ended, false);
+  gate.resolve({ data: [], nextCursor: null });
+  assert.deepEqual(await background, []);
+  assert.equal(f.processes.length, 1);
+});
+
+test("a late room spawn keeps its turn between kill acknowledgement and process exit", { timeout: 2000 }, async () => {
+  const spawn = deferred(), exit = deferred(), cancel = new AbortController();
+  let retries = 0;
+  const f = fixture([], new Map(), {
+    admit(room) {
+      if (!room) throw limit;
+      retries++;
+    },
+    open: () => spawn.promise,
+    afterKill: exit.promise,
+  });
+  const first = waited(f, 0, cancel.signal);
+  const second = waited(f, 1);
+  await flush();
+  assert.equal(retries, 1);
+  cancel.abort();
+  await assert.rejects(first, { name: "AbortError" });
+  spawn.resolve();
+  await flush();
+  assert.ok(f.processes[0].killed);
+  assert.equal(retries, 1);
+  exit.resolve();
+  await f.processes[0].exited;
+  assert.deepEqual(await second, []);
+  assert.equal(retries, 2);
+});
+
+test("aborting room acquisition reaps a late process", async () => {
+  const gate = deferred(), cancel = new AbortController();
+  let roomSignal;
+  const f = fixture([], new Map(), { admit(room) {
+    if (!room) throw limit;
+    roomSignal = room.signal;
+  }, open: () => gate.promise });
+  const result = waited(f, 0, cancel.signal).catch(e => e);
+  await flush();
+  cancel.abort();
+  assert.equal((await result).name, "AbortError");
+  assert.ok(roomSignal.aborted);
+  gate.resolve();
+  await f.processes[0].exited;
+  assert.ok(f.processes[0].killed);
+});
+
+test("usage ignores overlapping ticks and abort during a pending revision", async (t) => {
+  const gate = deferred(), hashing = deferred(), cancel = new AbortController();
+  const callbacks = [];
+  let tick;
+  t.mock.method(globalThis, "setInterval", fn => tick = fn);
+  const clear = t.mock.method(globalThis, "clearInterval", () => {});
+  const digest = t.mock.method(crypto.subtle, "digest", () => hashing.promise);
+  const f = fixture([thread("slow"), thread("fast")], new Map([["/fast.jsonl", root(used({ output_tokens: 4 }))]]),
+    { read: path => path === "/slow.jsonl" ? gate.promise : undefined });
+  const pending = f.usage(agent, { since, signal: cancel.signal, partial: rows => callbacks.push(rows) });
+  await flush();
+  const first = tick();
+  await tick();
+  assert.equal(digest.mock.callCount(), 1);
+  cancel.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.equal(clear.mock.callCount(), 1);
+  gate.resolve();
+  hashing.resolve(new ArrayBuffer(32));
+  await first;
+  await tick();
+  assert.deepEqual(callbacks, []);
+});
+
+test("usage streams changed owner projections and clears timers on abort and completion", async (t) => {
+  const digest = t.mock.method(crypto.subtle, "digest");
+  const timers = new Set(), gate = deferred(), cancel = new AbortController();
+  t.mock.method(globalThis, "setInterval", (tick, ms) => {
+    assert.equal(ms, 1000);
+    timers.add(tick);
+    return tick;
+  });
+  t.mock.method(globalThis, "clearInterval", tick => timers.delete(tick));
+  const tick = () => Promise.all([...timers].map(fn => fn()));
+  let readable = true;
+  const missingGate = deferred();
+  const f = fixture([thread("slow"), thread("fast"), thread("missing", { cwd: "/dir" })],
+    new Map(["fast", "slow"].map(id => ["/" + id + ".jsonl", root(used({ output_tokens: 4 }))])), {
+      read(path) {
+        if (path === "/slow.jsonl") return gate.promise;
+        if (path === "/missing.jsonl") return missingGate.promise;
+      },
+      savedSessions: () => [{ threadId: "missing", cwd: "/dir", channelId: "channel" }],
+      ownerReadable: () => readable,
+    });
+  const seen = [], other = [];
+  const result = f.usage(agent, { since, signal: signal(), partial(rows) { seen.push(rows); throw Error("consumer"); } });
+  const unowned = f.usage({ ...agent, pubkey: "c".repeat(64) },
+    { since, signal: cancel.signal, partial: rows => other.push(rows) });
+  await tick();
+  assert.deepEqual(seen, []);
+  await flush();
+  await tick();
+  await tick();
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0].map(s => s.id), ["fast"]);
+  missingGate.resolve();
+  await flush();
+  await tick();
+  assert.equal(digest.mock.callCount(), 2);
+  assert.deepEqual(seen[1].map(s => s.id), ["fast", "missing"]);
+  assert.equal(seen[0][0].channelId, "channel");
+  cancel.abort();
+  await assert.rejects(unowned, { name: "AbortError" });
+  assert.equal(timers.size, 1);
+  readable = false;
+  await tick();
+  assert.equal(seen.length, 3);
+  assert.deepEqual(other, []);
+  gate.resolve();
+  const final = await result;
+  assert.equal(digest.mock.callCount(), 5);
+  assert.equal(final.length, 3);
+  assert.deepEqual(seen[2], final.filter(s => s.id !== "slow"));
+  for (const { revision, ...row } of seen[2]) {
+    assert.equal(row.channelId, undefined);
+    assert.equal(revision, createHash("sha256").update(JSON.stringify(row)).digest("hex"));
+  }
+  assert.equal(timers.size, 0);
+  assert.equal(f.processes.length, 1);
 });
