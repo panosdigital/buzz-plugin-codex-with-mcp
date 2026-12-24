@@ -334,8 +334,8 @@ try {
   assert.deepEqual(recorded.gaps, []);
   await assert.rejects(access(startMarker), "reading usage must not start configured MCP programs");
   assert.equal(modelInputs.length, requestsBeforeRead, "reading usage must not call the model");
-  // Grow only this isolated fixture's persisted history. A real resume that
-  // hydrates all turns would now exceed the plugin's 4 MiB output frame bound.
+  // Grow the isolated history past the former 4 MiB bound to check that
+  // resume still excludes turns even when the response would fit.
   assert.ok(thread.path);
   assert.ok((await realpath(thread.path)).startsWith((await realpath(temporaryDirectory)) + "/"));
   const historyMarker = "Large saved conversation fixture.";

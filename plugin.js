@@ -5,7 +5,8 @@ export const PLUGIN_VERSION = "0.1.8";
 const SYNCED_SETTINGS_SCHEMA = { model: "string", effort: "string", scope: ["thread", "channel"] };
 const STORAGE_PREFIX = "digital.panos.buzz-plugin-codex-with-mcp/session/";
 const DEFAULT_WORKSPACE = "~/.buzz";
-const MAX_FRAME = 4 * 1024 * 1024;
+const MAX_FRAME = 128 * 1024 * 1024;
+const frameEncoder = new TextEncoder();
 const TRANSCRIPT_TURNS = 20;
 const MODEL_CATALOG_TTL_MS = 15_000;
 const IDLE_PROCESS_MS = 5 * 60_000;
@@ -378,7 +379,8 @@ export class CodexRpc {
     this.next = 0;
     this.pending = new Map();
     this.listeners = new Set();
-    this.buffer = "";
+    this.fragments = [];
+    this.frameBytes = 0;
     this.writes = Promise.resolve();
   }
 
@@ -429,16 +431,21 @@ export class CodexRpc {
     return () => this.listeners.delete(listener);
   }
 
-  read(chunk) {
-    if (this.failure) return;
+  read(chunk, limit = MAX_FRAME) {
     try {
-      this.buffer += chunk;
-      for (;;) {
-        const newline = this.buffer.indexOf("\n");
-        if (newline < 0) break;
-        if (newline > MAX_FRAME) throw new FrameTooLarge();
-        const line = this.buffer.slice(0, newline);
-        this.buffer = this.buffer.slice(newline + 1);
+      let start = 0;
+      while (!this.failure && start < chunk.length) {
+        const newline = chunk.indexOf("\n", start);
+        const part = chunk.slice(start, newline < 0 ? chunk.length : newline);
+        // Buzz delivers complete UTF-8 characters. Inline base64 needs no encoding.
+        this.frameBytes += /[^\x00-\x7f]/.test(part) ? frameEncoder.encode(part).length : part.length;
+        if (this.frameBytes > limit) throw new FrameTooLarge();
+        if (part) this.fragments.push(part);
+        if (newline < 0) return;
+        const line = this.fragments.length === 1 ? this.fragments[0] : this.fragments.join("");
+        this.fragments.length = 0;
+        this.frameBytes = 0;
+        start = newline + 1;
         if (!line.trim()) continue;
         const message = JSON.parse(line);
         if (message.id != null && !message.method) {
@@ -459,7 +466,6 @@ export class CodexRpc {
           for (const listener of this.listeners) listener(message);
         }
       }
-      if (this.buffer.length > MAX_FRAME) throw new FrameTooLarge();
     } catch (error) {
       this.fail(error instanceof SyntaxError ? new Error("Codex returned invalid JSON.") : error);
       void this.close();
@@ -516,6 +522,8 @@ export class CodexRpc {
 
   fail(problem) {
     if (this.failure) return;
+    this.fragments.length = 0;
+    this.frameBytes = 0;
     const error = asError(problem);
     this.failure = error;
     for (const waiter of this.pending.values()) {

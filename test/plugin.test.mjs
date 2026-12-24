@@ -1769,9 +1769,17 @@ test("a saved thread receives the conversation-specific Session Model once on re
   assert.equal(f.runtime.store.read(key).systemDigest, updated);
 });
 
-test("a saved conversation with history over the frame limit resumes without returning its turns", async () => {
+function smallHistoryFrames(t) {
+  const read = CodexRpc.prototype.read;
+  t.mock.method(CodexRpc.prototype, "read", function (chunk) {
+    read.call(this, chunk, 64 * 1024);
+  });
+}
+
+test("a saved conversation with history over the frame limit resumes without returning its turns", async (t) => {
+  smallHistoryFrames(t);
   const f = fixture({ resumeTurns: [{ id: "old-turn", status: "completed", items: [
-    { type: "userMessage", content: [{ type: "text", text: "x".repeat(4 * 1024 * 1024) }] },
+    { type: "userMessage", content: [{ type: "text", text: "x".repeat(64 * 1024) }] },
   ] }] });
   const key = f.runtime.store.key("agent", "channel");
   f.runtime.store.write(key, { threadId: "thread-1", cwd: "/home/test/.buzz", cursor: "saved-cursor" });
@@ -3438,9 +3446,10 @@ test("live and completed transcript reads are disposable and closing one does no
   assert.equal(f.bridges.length, 1);
 });
 
-test("oversized Activity pages retry from their cursor without closing the execution connection", async () => {
+test("oversized Activity pages retry from their cursor without closing the execution connection", async (t) => {
+  smallHistoryFrames(t);
   const entries = Array.from({ length: 12 }, (_,index) => ({ item: {
-    id: `item-${index}`, type: "agentMessage", text: "x".repeat(450000),
+    id: `item-${index}`, type: "agentMessage", text: "x".repeat(8192),
   } }));
   const f = fixture({ complete: false,
     turnPages: [{ data: [{ id: "turn-1", status: "interrupted", error: { message: "Persisted state" }, completedAt: 123 }], nextCursor: null }],
@@ -3464,9 +3473,10 @@ test("oversized Activity pages retry from their cursor without closing the execu
   await f.turns[0].finish(); await running;
 });
 
-test("an oversized single history item reports an Activity error and leaves the running turn alive", async () => {
+test("an oversized single history item reports an Activity error and leaves the running turn alive", async (t) => {
+  smallHistoryFrames(t);
   const f = fixture({ complete: false, turnPages: [{ data: [{ id: "turn-1" }], nextCursor: null }],
-    itemPages: { "turn-1": () => ({ data: [{ item: { type: "agentMessage", text: "x".repeat(4 * 1024 * 1024) } }], nextCursor: null }) },
+    itemPages: { "turn-1": () => ({ data: [{ item: { type: "agentMessage", text: "x".repeat(64 * 1024) } }], nextCursor: null }) },
   });
   const running = f.run(f.delivery());
   await f.started(1);
@@ -3478,8 +3488,9 @@ test("an oversized single history item reports an Activity error and leaves the 
   await f.turns[0].finish(); await running;
 });
 
-test("history retries retain a noninitial cursor and cancellation during recovery opens no replacement", async () => {
-  const entries = Array.from({ length: 10 }, (_, index) => ({ item: { id: `bulk-${index}`, type: "agentMessage", text: "x".repeat(450000) } }));
+test("history retries retain a noninitial cursor and cancellation during recovery opens no replacement", async (t) => {
+  smallHistoryFrames(t);
+  const entries = Array.from({ length: 10 }, (_, index) => ({ item: { id: `bulk-${index}`, type: "agentMessage", text: "x".repeat(8192) } }));
   const pages = { "turn-1": ({ cursor, limit }) => !cursor
     ? { data: [{ item: { id: "first", type: "agentMessage", text: "First page" } }], nextCursor: "0" }
     : { data: entries.slice(Number(cursor), Number(cursor) + limit), nextCursor: Number(cursor) + limit < entries.length ? String(Number(cursor) + limit) : null } };
@@ -3759,6 +3770,74 @@ test("plugin activation registers a 1.x harness without launching a process", as
   } finally {
     if (before === undefined) delete globalThis.localStorage;
     else globalThis.localStorage = before;
+  }
+});
+
+test("RPC stdout scans each preview chunk once and dispatches the next line", (t) => {
+  const rpc = new CodexRpc(), received = [];
+  rpc.subscribe(({ method, params }) => received.push([method, params?.length]));
+  const chunk = "A".repeat(4096);
+  const indexOf = String.prototype.indexOf;
+  let scanned = 0;
+  const search = t.mock.method(String.prototype, "indexOf", function (needle, start = 0) {
+    if (needle === "\n") scanned += this.length - start;
+    return indexOf.call(this, needle, start);
+  });
+  rpc.read('{"method":"preview","params":"');
+  for (let i = 0; i < 1280 && !rpc.failure; i++) rpc.read(chunk);
+  rpc.read('"}\n{"method":"next"}\n');
+  search.mock.restore();
+  assert.deepEqual(received, [["preview", 5 * 1024 * 1024], ["next", undefined]]);
+  assert.ok(scanned < 6 * 1024 * 1024, "partial lines must not be rescanned");
+});
+
+const mib = 1024 * 1024;
+function fillFrame(rpc, tail) {
+  // Reuse the same padding so rejected frames need no large allocation.
+  const padding = " ".repeat(mib);
+  for (let i = 0; i < 127 && !rpc.failure; i++) rpc.read(padding);
+  rpc.read(padding.slice(Buffer.byteLength(tail)));
+}
+
+test("RPC stdout accepts exactly 128 MiB excluding the newline", () => {
+  const rpc = new CodexRpc(), methods = [];
+  rpc.subscribe(({ method }) => methods.push(method));
+  const tail = '{"method":"exact"}';
+  fillFrame(rpc, tail);
+  rpc.read(tail + '\n{"method":"next"}\n');
+  assert.deepEqual(methods, ["exact", "next"]);
+});
+
+for (const suffix of ["", '\n{"method":"trailing"}\n']) {
+  test("RPC stdout rejects 128 MiB plus one UTF-8 byte " + (suffix ? "with newline" : "without newline"), (t) => {
+    const rpc = new CodexRpc(), methods = [];
+    rpc.subscribe(({ method }) => methods.push(method));
+    const tail = '{"method":"€"}';
+    fillFrame(rpc, tail);
+    assert.equal(rpc.failure, undefined);
+    const join = t.mock.fn(() => "");
+    rpc.fragments.join = join;
+    const parse = t.mock.method(JSON, "parse", () => ({}));
+    rpc.read(tail + " " + suffix);
+    rpc.read('{"method":"later"}\n');
+    assert.equal(join.mock.callCount(), 0);
+    assert.equal(parse.mock.callCount(), 0);
+    assert.equal(rpc.failure?.constructor.name, "FrameTooLarge");
+    assert.equal(rpc.failure.message, "Codex output exceeded the frame limit.");
+    assert.deepEqual(methods, ["connection/closed"]);
+    assert.equal(rpc.fragments.length, 0);
+    assert.equal(rpc.frameBytes, 0);
+  });
+}
+
+test("RPC stdout releases partial lines before reporting failure", () => {
+  for (const stop of [rpc => rpc.read("bad\nmore"), rpc => rpc.fail(new Error("exit")), rpc => rpc.close()]) {
+    const rpc = new CodexRpc();
+    let atClose;
+    rpc.subscribe(() => { atClose = [rpc.fragments?.length, rpc.frameBytes]; });
+    rpc.read('{"a":"é');
+    stop(rpc);
+    assert.deepEqual(atClose, [0, 0]);
   }
 });
 
