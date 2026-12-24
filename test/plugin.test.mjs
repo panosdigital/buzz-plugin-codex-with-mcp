@@ -3210,6 +3210,59 @@ for (const missing of ["Subview", "useOpenTranscript", "Transcript"]) {
   });
 }
 
+function editDetail(...changes) {
+  return transcriptItem({ type: "fileChange", changes }).detail;
+}
+
+test("fileChange treats added patch text as literal file contents", () => {
+  const header = "diff --git a/x.patch b/x.patch\nnew file mode 100644";
+  const files = header + "\n--- /dev/null\n+++ b/x.patch";
+  assert.equal(editDetail({ path: "x.patch", kind: "add", diff: "" }), header);
+  assert.equal(editDetail({ path: "x.patch", kind: "add", diff: "\n" }), files + "\n@@ -0,0 +1,1 @@\n+");
+  assert.equal(editDetail({ path: "x.patch", kind: { type: "add" }, diff: "--- a/x\n+++ b/x\n@@ -1 +1 @@\n\n" }),
+    files + "\n@@ -0,0 +1,4 @@\n+--- a/x\n++++ b/x\n+@@ -1 +1 @@\n+");
+});
+
+test("fileChange distinguishes empty deletions from removed lines", () => {
+  const header = "diff --git a/x b/x\ndeleted file mode 100644";
+  assert.equal(editDetail({ path: "x", kind: { type: "delete" }, diff: "" }), header);
+  assert.equal(editDetail({ path: "x", kind: "delete", diff: "old\n\n" }),
+    header + "\n--- a/x\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-old\n-");
+});
+
+test("fileChange preserves update headers and header-like changes inside hunks", () => {
+  const body = "@@ -1 +1 @@\n--- old\n+++ new";
+  const pair = "--- a/x\n+++ b/x\n" + body;
+  const patch = "diff --git a/x b/x\n" + pair;
+  for (const diff of [body, pair, patch]) {
+    assert.equal(editDetail({ path: "x", kind: "update", diff: diff + "\n" }), patch);
+  }
+  assert.equal(editDetail({ path: "x", diff: body }), patch);
+});
+
+test("fileChange fallback joins mixed edits and replaces trailing move notices", () => {
+  const kind = { type: "update", move_path: "new" };
+  assert.equal(editDetail(
+    { path: "a", kind: "add", diff: "one" },
+    { path: "b", kind: { type: "delete" }, diff: "two\n" },
+    { path: "old", kind, diff: "Moved to: new\n" },
+    { path: "c", kind: { ...kind, move_path: "d" }, diff: "@@ -1 +1 @@\n-before\n+after\n\nMoved to: d" },
+  ), [
+    "diff --git a/a b/a", "new file mode 100644", "--- /dev/null", "+++ b/a", "@@ -0,0 +1,1 @@", "+one",
+    "diff --git a/b b/b", "deleted file mode 100644", "--- a/b", "+++ /dev/null", "@@ -1,1 +0,0 @@", "-two",
+    "diff --git a/old b/new", "rename from old", "rename to new",
+    "diff --git a/c b/d", "--- a/c", "+++ b/d", "@@ -1 +1 @@", "-before", "+after",
+  ].join("\n"));
+});
+
+test("fileChange ignores invalid entries and preserves unrecognized diff text", () => {
+  for (const changes of [undefined, null, {}, []]) {
+    assert.equal(transcriptItem({ type: "fileChange", changes }).detail, "");
+  }
+  assert.equal(editDetail(null, false, {}, { kind: "add", diff: "x" }, { path: "", kind: "delete", diff: "y" },
+    { path: "x", diff: "plain\n" }, { diff: "unknown" }), "plain\nunknown");
+});
+
 test("Activity uses the host viewer for saved sessions and maps focus, timing and posted replies", async (t) => {
   const eventId = "a".repeat(64), author = "b".repeat(64), root = "c".repeat(64);
   const sent = "d".repeat(64), steer = "e".repeat(64), earlier = "f".repeat(64);
@@ -3235,8 +3288,9 @@ Request: "Show the result"
       { item: { id: "command", type: "commandExecution", command: "/bin/zsh -lc 'pwd'", durationMs: 70 },
         startedAtMs: 5100, completedAtMs: 5180 },
       { item: { id: "edit", type: "fileChange", changes: [
-        { path: "/workspace/file", diff: "+first" },
-        { path: "/workspace/another file", diff: "-old\n+second" },
+        { path: "/workspace/file", kind: { type: "add" }, diff: "first\n" },
+        null, 42, { path: "", kind: "delete", diff: "ignored" },
+        { path: "/workspace/another file", kind: { type: "update", move_path: null }, diff: "@@ -1 +1 @@\n-old\n+second" },
       ] } },
       buzzCall("posted", "reply_in_subthread"),
       buzzCall("failed", "send", { error: { message: "Failed to post" } }),
@@ -3290,7 +3344,13 @@ Request: "Show the result"
   assert.equal(command.at, 5100);
   assert.equal(command.completedAt, 5180);
   assert.deepEqual(edit.paths, ["/workspace/file", "/workspace/another file"]);
-  assert.equal(edit.output, "/workspace/file\n+first\n\n/workspace/another file\n-old\n+second");
+  assert.equal(edit.kind, "edit");
+  assert.equal(edit.output, [
+    "diff --git a//workspace/file b//workspace/file", "new file mode 100644",
+    "--- /dev/null", "+++ b//workspace/file", "@@ -0,0 +1,1 @@", "+first",
+    "diff --git a//workspace/another file b//workspace/another file",
+    "--- a//workspace/another file", "+++ b//workspace/another file", "@@ -1 +1 @@", "-old", "+second",
+  ].join("\n"));
   assert.deepEqual(posted, { id: "posted", at: 0, type: "message", text: "Published", posted: true, messageId: sent });
   assert.equal(failed.type, "tool");
   assert.equal(failed.status, "failed");

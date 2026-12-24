@@ -705,8 +705,44 @@ const display = (value) => value == null ? "" : typeof value === "string" ? valu
 const itemTitle = (type) => text(type).replace(/([a-z])([A-Z])/g, "$1 $2") || "Activity";
 const promptText = (item) => (item.content ?? []).map((part) =>
   text(part.text) || (part.type === "text" ? "" : `[${part.type}]`)).join("\n");
-const fileChangeOutput = (changes) => changes
-  .map(({ path, diff }) => `${text(path)}\n${text(diff)}`).join("\n\n");
+
+function filePatch({ path, kind, diff }) {
+  const file = text(path);
+  const type = typeof kind === "string" ? kind : kind?.type;
+  const content = text(diff);
+  if (type === "add" || type === "delete") {
+    if (!file) return "";
+    const added = type === "add";
+    const header = `diff --git a/${file} b/${file}\n${added ? "new" : "deleted"} file mode 100644`;
+    if (!content) return header;
+
+    // Codex sends the entire file here, even when its contents look like a patch.
+    const lines = content.replace(/\n$/, "").split("\n");
+    const sign = added ? "+" : "-";
+    return [
+      header,
+      added ? "--- /dev/null" : `--- a/${file}`,
+      added ? `+++ b/${file}` : "+++ /dev/null",
+      added ? `@@ -0,0 +1,${lines.length} @@` : `@@ -1,${lines.length} +0,0 @@`,
+      lines.map((line) => sign + line).join("\n"),
+    ].join("\n");
+  }
+
+  const patch = content.replace(/(?:\n\n|^)Moved to: [^\n]*\n?$/, "").replace(/\n$/, "");
+  if (!file || patch.startsWith("diff --git ")) return patch;
+  const move = text(kind?.move_path);
+  const target = move || file;
+  const header = `diff --git a/${file} b/${target}`;
+  if (/^@@\s+-\d+/m.test(patch)) {
+    const paths = /^--- [^\n]*\n\+\+\+ /.test(patch) ? "" : `--- a/${file}\n+++ b/${target}\n`;
+    return `${header}\n${paths}${patch}`;
+  }
+  return move ? `${header}\nrename from ${file}\nrename to ${move}` : patch;
+}
+
+const fileChanges = (item) => Array.isArray(item.changes)
+  ? item.changes.filter((change) => change && typeof change === "object") : [];
+const fileChangeOutput = (changes) => changes.map(filePatch).filter(Boolean).join("\n");
 
 function transcriptRequest(raw) {
   const quoted = [...raw.matchAll(/^Request: (".*")$/gm)].at(-1)?.[1];
@@ -728,7 +764,7 @@ export function transcriptItem(item) {
       return summary ? { ...result, title: "Thinking", detail: summary, detailFormat: "markdown" } : undefined;
     }
     case "commandExecution": return { ...result, title: "Command", format: "code", text: displayCommand(text(item.command)), detail: text(item.aggregatedOutput) };
-    case "fileChange": return { ...result, title: "File changes", detail: fileChangeOutput(item.changes ?? []) };
+    case "fileChange": return { ...result, title: "File changes", detail: fileChangeOutput(fileChanges(item)) };
     case "mcpToolCall":
     case "dynamicToolCall": return { ...result, title: [item.server || item.namespace, item.tool].filter(Boolean).join(" · ") || "Tool call",
       detail: [display(item.arguments), display(item.error ?? item.result ?? item.contentItems)].filter(Boolean).join("\n\n") };
@@ -806,10 +842,12 @@ function hostTranscriptItem({ item, startedAtMs, completedAtMs, outputDeferred }
     }
     case "commandExecution":
       return tool({ title: displayCommand(text(item.command)) || "Command", kind: "execute", output: text(item.aggregatedOutput) });
-    case "fileChange":
+    case "fileChange": {
+      const changes = fileChanges(item);
       return tool({ title: "Edit files", kind: "edit",
-        paths: (item.changes ?? []).map(({ path }) => text(path)).filter(Boolean),
-        output: fileChangeOutput(item.changes ?? []) });
+        paths: changes.map(({ path }) => text(path)).filter(Boolean),
+        output: fileChangeOutput(changes) });
+    }
     case "mcpToolCall":
     case "dynamicToolCall": {
       const server = item.server || item.namespace;
